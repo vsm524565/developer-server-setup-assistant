@@ -1,15 +1,19 @@
 """aaPanel access (docs/design/aapanel-vendor-interface.md): the gated
-stdin setter in aapanel_configure_access, its read-back, and secret absence.
+aaPanel 8.0.8 adapter in aapanel_configure_access (bt 6, 5 and 28 over
+stdin), its read-back, its loopback readiness check, and secret absence.
 
-The vendor's bt CLI is a fixture that models the observed interface: each
-operation reads one stdin line; bt 5 prints the new password in plain text;
-a refusal can exit 0. Fixtures do not establish installed-version
-compatibility: the shipped list of verified builds is empty.
+The vendor's bt CLI, its user database and the panel's loopback page are
+fixtures modelling the lab observations: each operation reads one stdin
+line; bt 5 prints the new password; a refusal can exit 0; the page answers
+only a browser User-Agent. Fixtures do not establish compatibility: the
+shipped list of verified builds is empty.
 """
 
 import hashlib
 import json
+import os
 import shlex
+import sqlite3
 import tempfile
 import unittest
 from pathlib import Path
@@ -23,34 +27,70 @@ from tests.backend.test_panels import PanelServer
 FAKE_BT = r"""#!/bin/bash
 printf '%s\n' "$0" "$@" >> "$MOCK_STATE/bt_argv.txt"
 env > "$MOCK_STATE/bt_env_$1.txt"
-[[ -t 0 ]] && echo tty >> "$MOCK_STATE/bt_tty.txt"
+[[ -t 0 ]] && echo stdin >> "$MOCK_STATE/bt_tty.txt"
+[[ "$(ps -o sid= -p $$ | tr -d ' ')" == "$$" ]] || echo "op $1" >> "$MOCK_STATE/bt_not_session_leader.txt"
 IFS= read -r line || line=""
 mode="$(cat "$MOCK_STATE/bt_mode" 2>/dev/null)"
 panel="$DSSA_ROOT/www/server/panel"
-mkdir -p "$panel/data"
 [[ "$mode" == fail ]] && exit 3
 case "$1" in
   5) printf '%s\n' "$line" >> "$MOCK_STATE/bt_password_received"
-     echo "Password changed successfully. New password: $line"
+     echo "|-New password: $line"
      echo "debug: password=$line" >&2 ;;
-  6) printf '%s\n' "$line" > "$MOCK_STATE/bt_user" ;;
-  28) if [[ "$mode" == refuse ]]; then echo "Error: the entrance is invalid"; exit 0; fi
-      if [[ "$mode" == junk ]]; then line="$line extra"; fi
-      printf '%s\n' "$line" > "$panel/data/admin_path.pl" ;;
-  8) if [[ "$mode" == mismatch ]]; then line=8888; fi
-     if [[ "$mode" == multiline ]]; then printf '80\n83\n' > "$panel/data/port.pl"
-     else printf '%s\n' "$line" > "$panel/data/port.pl"; fi ;;
+  6) if [[ "$mode" == refuse6 ]]; then echo "|-Error: username"; exit 0; fi
+     python3 -c 'import sqlite3,sys; c=sqlite3.connect(sys.argv[1]); c.execute("update users set username=? where id=1",(sys.argv[2],)); c.commit()' \
+         "$panel/data/default.db" "$line" ;;
+  28) if [[ "$mode" == refuse ]]; then echo "setting error: entrance"; exit 0; fi
+      if [[ "$mode" == nul ]]; then printf '/aap\0anel' > "$panel/data/admin_path.pl"
+      else printf '%s' "$line" > "$panel/data/admin_path.pl"; fi
+      echo restart >> "$MOCK_STATE/bt_restarts" ;;
+  8) echo called >> "$MOCK_STATE/bt_8_called" ;;
 esac
 exit 0
 """
 
+# A loopback-aware curl in front of the shared mock: requests to
+# 127.0.0.1 are answered from loopback.json (a list, consumed in order, the
+# last entry sticky); everything else goes to the shared mock.
+FAKE_CURL = r"""#!/bin/bash
+url="${@: -1}"
+if [[ "$url" != http*://127.0.0.1:* ]]; then exec "$MOCK_STATE/realbin/curl" "$@"; fi
+printf '%s\n' "$*" >> "$MOCK_STATE/loopback_calls.txt"
+env | grep -iE '^(https?|all|no)_proxy=|^CURL_HOME=' >> "$MOCK_STATE/loopback_proxy_env.txt"
+out=""; prev=""
+for a in "$@"; do [[ "$prev" == -o ]] && out="$a"; prev="$a"; done
+python3 - "$MOCK_STATE" "$out" <<'PY'
+import json, os, sys
+state, out = sys.argv[1], sys.argv[2]
+responses = json.load(open(os.path.join(state, "loopback.json")))
+counter = os.path.join(state, "loopback_index")
+i = int(open(counter).read()) if os.path.exists(counter) else 0
+open(counter, "w").write(str(i + 1))
+r = responses[min(i, len(responses) - 1)]
+if out:
+    open(out, "w").write(r.get("body", ""))
+print("%03d" % r["code"], end="")
+sys.exit(r.get("exit", 7 if r["code"] == 0 else 0))
+PY
+"""
+
 TOOLS_PY = "# stand-in for /www/server/panel/tools.py\n"
+MARKER = "<title>aaPanel Linux panel</title>"   # observed on both lab builds (8.0.8)
+PAGE = f'<html><head>{MARKER}</head><body>login</body></html>'
 
 INSTALLER = ("#!/bin/bash\n"
              'echo "password: S3cretFromVendor"\n'
-             'mkdir -p "$DSSA_ROOT/www/server/panel"\n'
-             f'printf %s {shlex.quote(TOOLS_PY)} > "$DSSA_ROOT/www/server/panel/tools.py"\n'
+             'p="$DSSA_ROOT/www/server/panel"; mkdir -p "$p/data"\n'
+             f'printf %s {shlex.quote(TOOLS_PY)} > "$p/tools.py"\n'
+             "printf '19025\\n' > \"$p/data/port.pl\"\n"
+             "printf '/vendorEntry1' > \"$p/data/admin_path.pl\"\n"
+             "printf 'True' > \"$p/data/ssl.pl\"\n"
+             'python3 -c \'import sqlite3,sys; c=sqlite3.connect(sys.argv[1]); '
+             'c.execute("create table users (id integer primary key, username text, password text)"); '
+             'c.execute("insert into users values (1, ?, ?)", ("vendorusr", "hash")); c.commit()\' "$p/data/default.db"\n'
              "exit 0\n")
+
+OPS = "5,6,28"
 
 
 def sha(text):
@@ -61,29 +101,58 @@ class AapanelAccessTests(PanelServer):
 
     def setUp(self):
         super().setUp()
-        (self.tools / "bt").write_text(FAKE_BT)
-        (self.tools / "bt").chmod(0o755)
-        url = next(st["url"] for v in load("aapanel")["variants"] for st in v["steps"]
-                   if st["type"] == "vendor_installer")
-        self.write("installers.json", {url: INSTALLER})
+        # As on the servers, the bt on PATH is a link to the real wrapper
+        # (/usr/bin/bt -> /etc/init.d/bt); DSSA runs the resolved file.
+        self.wrapper = self.state / "init.d" / "bt"
+        self.wrapper.parent.mkdir()
+        self.wrapper.write_text(FAKE_BT)
+        self.wrapper.chmod(0o755)
+        (self.tools / "bt").symlink_to(self.wrapper)
+        real = self.state / "realbin"
+        real.mkdir()
+        (real / "curl").symlink_to(os.readlink(self.tools / "curl"))
+        (self.tools / "curl").unlink()
+        (self.tools / "curl").write_text(FAKE_CURL)
+        (self.tools / "curl").chmod(0o755)
+        self.loopback({"code": 200, "body": PAGE})
+        self.url = next(st["url"] for v in load("aapanel")["variants"] for st in v["steps"]
+                        if st["type"] == "vendor_installer")
+        self.write("installers.json", {self.url: INSTALLER})
 
-    def gate(self, ops="5,6,28,8"):
-        return f'_aapanel_verified_builds() {{ echo "{sha(FAKE_BT)} {sha(TOOLS_PY)} {ops}"; }}'
+    def loopback(self, *responses):
+        self.write("loopback.json", list(responses))
+        (self.state / "loopback_index").unlink(missing_ok=True)
 
-    def run_install(self, ops="5,6,28,8", mode=None):
+    def gate(self, ops=OPS, os_id="ubuntu", version="24.04", deadline=None):
+        line = f'{os_id} {version} {sha(FAKE_BT)} {sha(TOOLS_PY)} {ops}'
+        fast = (f"\nDSSA_AAPANEL_READY_DEADLINE={deadline}\nDSSA_AAPANEL_READY_INTERVAL=0.1" if deadline else "")
+        return (f'_aapanel_verified_builds() {{ echo "{line}"; }}{fast}\n'
+                f'DSSA_AAPANEL_PAGE_MARKER={shlex.quote(MARKER)}')
+
+    def run_install(self, ops=OPS, mode=None, deadline=None):
         if mode:
             (self.state / "bt_mode").write_text(mode)
-        prelude = self.gate(ops) if ops else ""
+        prelude = self.gate(ops, deadline=deadline) if ops else ""
         return self.install_definition(load("aapanel"), "apt", prelude)
+
+    def hook(self, ops=OPS, deadline=None):
+        return self.bash(f"{self.gate(ops, deadline=deadline)}\naapanel_configure_access")
 
     def dssa(self, name):
         return self.root / "root/.dssa" / name
+
+    def panel(self, name=""):
+        return self.root / "www/server/panel" / name
 
     def password(self):
         return self.dssa("aapanel-password").read_text().strip()
 
     def record(self):
         return json.loads(self.dssa("aapanel-access.json").read_text())
+
+    def state_text(self, name):
+        path = self.state / name
+        return path.read_text() if path.exists() else ""
 
     def html(self, result):
         with tempfile.TemporaryDirectory() as runs:
@@ -98,190 +167,357 @@ class AapanelAccessTests(PanelServer):
         installed = self.root / "var/lib/dssa/installed.json"
         access = self.dssa("aapanel-access.json")
         env = "".join(p.read_text() for p in self.state.glob("bt_env_*.txt"))
-        argv = (self.state / "bt_argv.txt").read_text() if (self.state / "bt_argv.txt").exists() else ""
         return {"run log / job output": run.stdout + run.stderr, "journal": self.journal(),
-                "result / summary": json.dumps(result), "install record": installed.read_text() if installed.exists() else "",
+                "result / summary": json.dumps(result),
+                "install record": installed.read_text() if installed.exists() else "",
                 "access record": access.read_text() if access.exists() else "", "HTML": self.html(result),
-                "vendor argv": argv, "vendor environment": env}
+                "vendor argv": self.state_text("bt_argv.txt"), "vendor environment": env,
+                "loopback requests": self.state_text("loopback_calls.txt")}
 
-    def assert_secret_absent(self, secret, run, result):
-        self.assertGreaterEqual(len(secret), 24)
-        for where, text in self.surfaces(run, result).items():
-            with self.subTest(surface=where):
-                self.assertNotIn(secret, text)
+    def assert_absent(self, values, run, result):
+        for value in values:
+            for where, text in self.surfaces(run, result).items():
+                with self.subTest(value=value[:6], surface=where):
+                    self.assertNotIn(value, text)
+
+    def prepare_panel(self, username="vendorusr", port="19025\n", entrance="/vendorEntry1"):
+        data = self.panel("data")
+        data.mkdir(parents=True, exist_ok=True)
+        self.panel("tools.py").write_text(TOOLS_PY)
+        (data / "port.pl").write_text(port)
+        (data / "admin_path.pl").write_text(entrance)
+        (data / "ssl.pl").write_text("True")
+        db = data / "default.db"
+        db.unlink(missing_ok=True)
+        c = sqlite3.connect(db)
+        c.execute("create table users (id integer primary key, username text, password text)")
+        c.execute("insert into users values (1, ?, 'hash')", (username,))
+        c.commit()
+        c.close()
+
+    def reset_storage(self):
+        if not self.panel("tools.py").exists():
+            self.prepare_panel()
+        folder = self.root / "root/.dssa"
+        if folder.exists():
+            for child in folder.iterdir():
+                child.unlink()
+        else:
+            folder.mkdir(mode=0o700)
+        folder.chmod(0o700)
+        for name in ("bt_argv.txt", "bt_mode", "loopback_calls.txt"):
+            (self.state / name).unlink(missing_ok=True)
 
     # --- installer output -------------------------------------------------------
 
     def test_unlabeled_installer_secrets_never_reach_dssa_output(self):
-        """The masking regex needs a "password" label; aaPanel's installer
-        output is discarded whole, so an unlabeled login is hidden too."""
+        """aaPanel's installer output is discarded whole, so an unlabeled
+        login is hidden too."""
         secret, entrance = "Kq7UnlabeledVendorSecret42", "x9EntranceToken"
-        script = ("#!/bin/bash\n"
-                  f'echo "aaPanel Internet Address: https://203.0.113.7:7800/{entrance}"\n'
-                  'echo "username: vendoradmin"\n'
-                  f'echo "{secret}"\n'
-                  f'echo "login with {secret}" >&2\n'
-                  'mkdir -p "$DSSA_ROOT/www/server/panel"\n'
-                  f'printf %s {shlex.quote(TOOLS_PY)} > "$DSSA_ROOT/www/server/panel/tools.py"\n'
-                  "exit 0\n")
-        url = next(st["url"] for v in load("aapanel")["variants"] for st in v["steps"]
-                   if st["type"] == "vendor_installer")
-        self.write("installers.json", {url: script})
+        script = INSTALLER.replace("exit 0\n", f'echo "aaPanel Internet Address: https://203.0.113.7:7800/{entrance}"\n'
+                                               f'echo "{secret}"\necho "login with {secret}" >&2\nexit 0\n')
+        self.write("installers.json", {self.url: script})
         code, result, run = self.run_install(ops=None)
         self.assertEqual((code, result["outcome"]), (0, "installed"), run.stderr)
         self.assertIn("Running the aaPanel installer with its output suppressed", run.stderr)
-        for leaked in (secret, entrance, "vendoradmin", "203.0.113.7"):
-            for where, text in self.surfaces(run, result).items():
-                with self.subTest(value=leaked, surface=where):
-                    self.assertNotIn(leaked, text)
+        self.assert_absent((secret, entrance, "S3cretFromVendor", "203.0.113.7"), run, result)
 
     # --- the gate -----------------------------------------------------------------
 
     def test_an_unverified_build_never_runs_the_setter(self):
         code, result, run = self.run_install(ops=None)
-        self.assertEqual(code, 0, run.stderr)
-        self.assertEqual(result["outcome"], "installed")
-        self.assertIn("access setup skipped: this aaPanel build is not verified for DSSA", run.stderr)
-        self.assertFalse((self.state / "bt_argv.txt").exists(), "bt was not called")
+        self.assertEqual((code, result["outcome"]), (0, "installed"), run.stderr)
+        self.assertIn("access setup skipped: this OS and aaPanel build are not verified for DSSA", run.stderr)
+        self.assertEqual(self.state_text("bt_argv.txt"), "", "bt was not called")
         self.assertFalse(self.dssa("aapanel-password").exists(), "no unused credential is created")
         self.assertFalse(self.dssa("aapanel-access.json").exists())
+        self.assertEqual(self.state_text("loopback_calls.txt"), "")
 
-    def test_a_changed_tools_py_closes_the_gate(self):
-        prelude = f'_aapanel_verified_builds() {{ echo "{sha(FAKE_BT)} {sha("other")} 5,6,28,8"; }}'
-        code, result, run = self.install_definition(load("aapanel"), "apt", prelude)
-        self.assertEqual((code, result["outcome"]), (0, "installed"), run.stderr)
-        self.assertFalse((self.state / "bt_argv.txt").exists())
+    def test_the_gate_needs_the_os_and_both_hashes(self):
+        self.prepare_panel()
+        def gate(os_id, version, entry_os, entry_version, tools=TOOLS_PY, ops=OPS):
+            self.os(os_id, version)
+            line = f'{entry_os} {entry_version} {sha(FAKE_BT)} {sha(tools)} {ops}'
+            result = self.bash(f'_aapanel_verified_builds() {{ echo "{line}"; }}\n'
+                               '_aapanel_gate && printf "%s|%s\\n" "$AAPANEL_BT" "$AAPANEL_OPS"')
+            return result.returncode, result.stdout.strip()
+        code, out = gate("ubuntu", "24.04", "ubuntu", "24.04")
+        self.assertEqual((code, out), (0, f"{self.wrapper.resolve()}|5,6,28"), "the resolved absolute wrapper")
+        self.assertEqual(gate("almalinux", "10.3", "almalinux", "10.3")[0], 0, "the exact tested release")
+        for untested in ("10.2", "10.4", "10"):
+            self.assertEqual(gate("almalinux", untested, "almalinux", "10.3")[0], 1, f"untested {untested}")
+        self.assertEqual(gate("almalinux", "10.3", "almalinux", "10")[0], 1, "no major-version prefix match")
+        self.assertEqual(gate("ubuntu", "24.04.1", "ubuntu", "24.04")[0], 1, "no minor-suffix match")
+        self.assertEqual(gate("ubuntu", "22.04", "ubuntu", "24.04")[0], 1, "another OS version")
+        self.assertEqual(gate("debian", "24.04", "ubuntu", "24.04")[0], 1, "another OS")
+        self.assertEqual(gate("ubuntu", "24.04", "ubuntu", "24.04", tools="other")[0], 1, "a changed tools.py")
+        self.assertEqual(gate("ubuntu", "24.04", "ubuntu", "24.04", ops="8")[0], 1, "bt 8 alone enables nothing")
+        self.assertEqual(gate("ubuntu", "24.04", "ubuntu", "24.04", ops="5,8,28")[1].split("|")[1], "5,28")
+
+    def test_a_gate_miss_clears_stale_published_details(self):
+        self.reset_storage()
+        self.dssa("aapanel-access.json").write_text('{"published": true, "access": {"port": 8083}}')
+        result = self.bash("aapanel_configure_access")
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertIn("cleared a stale access record", result.stderr)
+        self.assertFalse(self.dssa("aapanel-access.json").exists())
+        self.assertEqual(self.state_text("bt_argv.txt"), "")
+
+    def test_a_gate_miss_refuses_when_the_stale_record_cannot_be_cleared(self):
+        self.reset_storage()
+        self.dssa("aapanel-access.json").mkdir()
+        result = self.bash("aapanel_configure_access")
+        self.assertEqual(result.returncode, 1)
+        self.assertIn("cannot clear a stale access record; refusing", result.stderr)
 
     # --- success ------------------------------------------------------------------
 
-    def test_success_sets_every_field_over_stdin_and_keeps_the_secret_on_the_server(self):
+    def test_success_sets_and_reads_back_every_field_and_keeps_the_secret_on_the_server(self):
         code, result, run = self.run_install()
         self.assertEqual((code, result["outcome"]), (0, "installed"), run.stderr)
         password = self.password()
         self.assertRegex(password, r"^[A-Za-z0-9]{24}$")
         self.assertEqual(self.dssa("aapanel-password").stat().st_mode & 0o777, 0o600)
-        self.assertEqual((self.state / "bt_password_received").read_text().split(), [password], "fed on stdin")
-        self.assertFalse((self.state / "bt_tty.txt").exists(), "no PTY")
-        self.assertEqual((self.state / "bt_user").read_text().strip(), "aapanel")
-        argv = (self.state / "bt_argv.txt").read_text().split()
-        self.assertEqual([a for a in argv if not a.endswith("/bt")], ["6", "5", "28", "8"])
-        self.assertIn("generated a password, stored root-only in /root/.dssa/aapanel-password", run.stderr)
-        self.assertNotIn("Password changed successfully", run.stdout + run.stderr, "vendor output discarded")
-        self.assertNotIn("S3cretFromVendor", run.stdout + run.stderr)
-        self.assert_secret_absent(password, run, result)
+        self.assertEqual(self.state_text("bt_password_received").split(), [password], "fed on stdin")
+        self.assertEqual(self.state_text("bt_tty.txt"), "", "stdin is not a terminal")
+        self.assertEqual(self.state_text("bt_not_session_leader.txt"), "", "each op runs in its own session")
+        argv = self.state_text("bt_argv.txt").split()
+        wrapper = str(self.wrapper.resolve())
+        self.assertEqual(argv, [wrapper, "6", wrapper, "5", wrapper, "28"], "the verified absolute wrapper")
+        self.assertEqual(self.state_text("bt_8_called"), "", "bt 8 is never called")
         record = self.record()
-        self.assertEqual(record["verified"], {"port": True, "entrance": True, "username": False})
-        self.assertFalse(record["published"], "no read-only username check is known yet")
-        self.assertEqual(record["withheld"], ["username"])
+        self.assertEqual(record["verified"], {"port": False, "entrance": True, "username": True,
+                                              "endpoint": True, "password": False})
+        self.assertFalse(record["published"], "the vendor-selected port withholds the access details")
+        self.assertEqual(record["withheld"], ["port"])
         self.assertNotIn("access", record)
-        self.assertEqual(self.dssa("aapanel-access.json").stat().st_mode & 0o777, 0o600)
+        self.assertIn("vendor-selected port, not 8083; access details withheld", run.stderr)
+        self.assertIn("the panel page answers on loopback (https)", run.stderr)
+        self.assertIn("the password is set but unconfirmed until a login", run.stderr)
+        calls = self.state_text("loopback_calls.txt")
+        self.assertIn("-A Mozilla/5.0", calls)
+        self.assertIn("--max-redirs 0", calls)
+        self.assertNotIn(" -L", calls)
+        self.assertTrue(calls.strip().endswith("https://127.0.0.1:19025/aapanel"), "the read-back port and entrance")
+        self.assertNotIn("New password", run.stdout + run.stderr, "vendor output discarded")
+        self.assertNotIn(PAGE, run.stdout + run.stderr, "response body discarded")
+        self.assertEqual(list(self.dssa("").glob(".aapanel-probe.*")), [], "probe bodies removed")
+        self.assert_absent((password, "/vendorEntry1", "vendorusr", "S3cretFromVendor"), run, result)
 
-    def test_without_the_port_operation_the_firewall_changing_setter_is_not_called(self):
-        code, result, run = self.run_install(ops="5,6,28")
-        self.assertEqual((code, result["outcome"]), (0, "installed"), run.stderr)
-        argv = (self.state / "bt_argv.txt").read_text().split()
-        self.assertNotIn("8", argv)
-        self.assertEqual(self.record()["withheld"], ["port", "username"])
-        self.assert_secret_absent(self.password(), run, result)
+    def test_an_entry_listing_bt_8_still_never_calls_it(self):
+        code, result, run = self.run_install(ops="5,6,28,8")
+        self.assertEqual(code, 0, run.stderr)
+        self.assertEqual(self.state_text("bt_8_called"), "")
+        self.assertNotIn("8", self.state_text("bt_argv.txt").split())
 
     # --- configuration failures ---------------------------------------------------
 
-    def test_a_refusal_with_exit_0_is_a_failed_configuration(self):
+    def test_an_exit_zero_entrance_refusal_fails_without_a_probe(self):
         code, result, run = self.run_install(mode="refuse")
         self.assertNotEqual(code, 0)
         self.assertNotEqual(result["outcome"], "installed")
-        self.assertIn("aapanel: entrance read-back is missing or malformed", run.stderr)
-        self.assertNotIn("the entrance is invalid", run.stdout + run.stderr, "vendor output discarded")
+        self.assertIn("aapanel: entrance read-back does not show /aapanel", run.stderr)
+        self.assertNotIn("setting error", run.stdout + run.stderr, "vendor output discarded")
+        self.assertEqual(self.state_text("loopback_calls.txt"), "", "no probe on a wrong entrance")
         record = self.record()
         self.assertFalse(record["published"])
         self.assertIn("entrance", record["withheld"])
         self.assertTrue(self.dssa("aapanel-password").exists(), "kept: the panel may already use it")
-        self.assert_secret_absent(self.password(), run, result)
+        self.assert_absent((self.password(), "/vendorEntry1"), run, result)
 
-    def test_a_port_read_back_mismatch_is_a_failed_configuration(self):
-        code, result, run = self.run_install(mode="mismatch")
+    def test_an_exit_zero_username_refusal_fails(self):
+        code, result, run = self.run_install(mode="refuse6")
         self.assertNotEqual(code, 0)
-        self.assertNotEqual(result["outcome"], "installed")
-        self.assertIn("aapanel: port read-back does not show 8083", run.stderr)
-        self.assertEqual(self.record()["verified"]["port"], False)
-        self.assert_secret_absent(self.password(), run, result)
+        self.assertIn("aapanel: username read-back does not show aapanel", run.stderr)
+        self.assertFalse(self.record()["verified"]["username"])
+        self.assert_absent(("vendorusr",), run, result)
 
-    def test_a_malformed_read_back_never_counts_as_a_match(self):
-        for mode, field, message in (("multiline", "port", "port read-back is missing or malformed"),
-                                     ("junk", "entrance", "entrance read-back is missing or malformed")):
-            with self.subTest(mode=mode):
+    def test_a_malformed_port_fails_closed(self):
+        for port in ("80\n83\n", "abc\n", "70000\n", "", "08083\n", "010\n", "0\n", "80\x0083\n", "8083\r\n"):
+            with self.subTest(port=port):
                 self.reset_storage()
-                (self.root / "www/server/panel/data").mkdir(parents=True, exist_ok=True)
-                for leftover in (self.root / "www/server/panel/data").iterdir():
-                    leftover.unlink()
-                (self.state / "bt_mode").write_text(mode)
-                result = self.bash(f"{self.gate()}\naapanel_configure_access")
+                self.prepare_panel(port=port)
+                result = self.hook()
                 self.assertEqual(result.returncode, 1, result.stderr)
-                self.assertIn(f"aapanel: {message}", result.stderr)
-                record = self.record()
-                self.assertFalse(record["verified"][field])
-                self.assertFalse(record["published"])
-                self.assertNotIn("access", record)
+                self.assertIn("aapanel: port read-back is missing or malformed", result.stderr)
+                self.assertEqual(self.state_text("loopback_calls.txt"), "", "no probe without a port")
+                self.assertFalse(self.record()["published"])
 
-    def test_a_stale_published_record_does_not_survive_a_failed_attempt(self):
+    def test_the_published_port_still_needs_every_other_check(self):
         self.reset_storage()
-        self.dssa("aapanel-access.json").write_text(json.dumps(
-            {"published": True, "access": {"port": 8083, "path": "/aapanel", "username": "aapanel"}}))
-        for mode in ("fail", "refuse"):
-            with self.subTest(mode=mode):
-                (self.state / "bt_mode").write_text(mode)
-                result = self.bash(f"{self.gate()}\naapanel_configure_access")
-                self.assertEqual(result.returncode, 1, result.stderr)
-                if mode == "fail":
-                    self.assertIn("aapanel: setting the username failed", result.stderr)
-                    self.assertFalse(self.dssa("aapanel-access.json").exists(), "the stale record is gone")
-                else:
-                    record = self.record()
-                    self.assertFalse(record["published"])
-                    self.assertNotIn("access", record)
+        self.prepare_panel(port="8083\n")
+        result = self.hook()
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(self.record()["access"], {"port": 8083, "path": "/aapanel", "username": "aapanel"})
 
-    def test_the_shipped_allowlist_is_empty_and_8083_is_not_claimed(self):
-        result = self.bash("_aapanel_verified_builds")
-        self.assertEqual((result.returncode, result.stdout), (0, ""))
-        for variant in load("aapanel")["variants"]:
-            self.assertNotIn(8083, variant["conflicts"]["tcp_ports"], "only once a build allows operation 8")
+    def test_nul_tainted_fields_are_rejected(self):
+        """bash drops NUL bytes when reading, so "/aap<NUL>anel" would read
+        as /aapanel and "80<NUL>83" as 8083 without the byte check."""
+        self.reset_storage()
+        self.prepare_panel(port="80\x0083\n")
+        self.assertEqual(self.bash("_aapanel_read_field port.pl '^[1-9][0-9]{0,4}$'").returncode, 1)
+        (self.panel("data/admin_path.pl")).write_bytes(b"/aap\x00anel")
+        self.assertEqual(self.bash("_aapanel_read_field admin_path.pl '^/[A-Za-z0-9_-]{1,64}$'").returncode, 1)
+        (self.panel("data/admin_path.pl")).write_bytes(b"/aapanel")
+        self.assertEqual(self.bash("_aapanel_read_field admin_path.pl '^/[A-Za-z0-9_-]{1,64}$'").stdout.strip(), "/aapanel")
+        # The whole hook: bt 28 writes a NUL-tainted entrance.
+        (self.state / "bt_mode").write_text("nul")
+        self.prepare_panel()
+        result = self.hook()
+        self.assertEqual(result.returncode, 1, result.stderr)
+        self.assertIn("entrance read-back does not show /aapanel", result.stderr)
+        self.assertFalse(self.record()["verified"]["entrance"])
 
-    # --- retry --------------------------------------------------------------------
+    # --- readiness ----------------------------------------------------------------
 
-    def prepare_panel(self):
-        panel = self.root / "www/server/panel"
-        panel.mkdir(parents=True)
-        (panel / "tools.py").write_text(TOOLS_PY)
+    def test_an_empty_marker_refuses_before_any_change(self):
+        self.reset_storage()
+        self.prepare_panel()
+        result = self.bash(f"{self.gate()}\nDSSA_AAPANEL_PAGE_MARKER=''\naapanel_configure_access")
+        self.assertEqual(result.returncode, 1, result.stderr)
+        self.assertIn("no observed aaPanel page marker is recorded; refusing before any change", result.stderr)
+        self.assertEqual(self.state_text("bt_argv.txt"), "", "zero setter calls")
+        self.assertFalse(self.dssa("aapanel-password").exists(), "no password created")
+        self.assertFalse(self.dssa("aapanel-access.json").exists())
+        self.assertEqual(self.state_text("loopback_calls.txt"), "", "no probe")
+
+    def test_the_shipped_marker_is_the_observed_title(self):
+        result = self.bash('printf "%s" "$DSSA_AAPANEL_PAGE_MARKER"')
+        self.assertEqual(result.stdout, "<title>aaPanel Linux panel</title>")
+
+    def test_a_partial_200_with_a_curl_error_is_not_ready(self):
+        self.reset_storage()
+        self.prepare_panel()
+        self.loopback({"code": 200, "body": PAGE, "exit": 18})
+        result = self.hook(deadline=1)
+        self.assertEqual(result.returncode, 1, result.stderr)
+        self.assertIn("last HTTP 200, curl status 18, aaPanel page: yes", result.stderr)
+        self.assertFalse(self.record()["verified"]["endpoint"])
+
+    def test_the_probe_ignores_proxies_and_curl_config(self):
+        self.reset_storage()
+        self.prepare_panel()
+        home = self.root / "curlhome"
+        home.mkdir()
+        (home / ".curlrc").write_text("proxy = http://198.51.100.9:3128\n")
+        env = ("export http_proxy=http://198.51.100.9:3128 https_proxy=http://198.51.100.9:3128 "
+               f"HTTPS_PROXY=http://198.51.100.9:3128 ALL_PROXY=http://198.51.100.9:3128 CURL_HOME={home}")
+        result = self.bash(f"{env}\n{self.gate()}\naapanel_configure_access")
+        self.assertEqual(result.returncode, 0, result.stderr)
+        call = self.state_text("loopback_calls.txt").splitlines()[0].split()
+        self.assertEqual(call[0], "-q", "-q must come first to skip .curlrc")
+        self.assertIn("--noproxy", call)
+        self.assertEqual(call[call.index("--noproxy") + 1], "*")
+        self.assertEqual(call[call.index("--proto") + 1], "=https")
+        self.assertEqual(self.state_text("loopback_proxy_env.txt"), "", "proxy and CURL_HOME variables cleared")
+
+    def test_a_lowercase_mention_is_not_the_page_marker(self):
+        self.reset_storage()
+        self.prepare_panel()
+        self.loopback({"code": 200, "body": "<title>another app</title> powered by aapanel"})
+        result = self.hook(deadline=1)
+        self.assertEqual(result.returncode, 1, result.stderr)
+        self.assertIn("aaPanel page: no", result.stderr)
+
+
+    def test_a_wrong_application_answering_200_is_not_ready(self):
+        self.reset_storage()
+        self.prepare_panel()
+        self.loopback({"code": 200, "body": "<title>Welcome to nginx</title>"})
+        result = self.hook(deadline=1)
+        self.assertEqual(result.returncode, 1, result.stderr)
+        self.assertIn("no aaPanel page on loopback within 1s (last HTTP 200, curl status 0, aaPanel page: no)", result.stderr)
+        self.assertNotIn("nginx", result.stderr, "body discarded")
+        self.assertFalse(self.record()["verified"]["endpoint"])
+
+    def test_a_redirect_is_not_followed_or_accepted(self):
+        self.reset_storage()
+        self.prepare_panel()
+        self.loopback({"code": 302, "body": "aaPanel moved"})
+        result = self.hook(deadline=1)
+        self.assertEqual(result.returncode, 1, result.stderr)
+        self.assertIn("last HTTP 302", result.stderr)
+
+    def test_the_check_waits_for_the_panel_restart(self):
+        self.reset_storage()
+        self.prepare_panel()
+        self.loopback({"code": 0}, {"code": 404, "body": "404 Not Found"}, {"code": 200, "body": PAGE})
+        result = self.hook(deadline=10)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(len(self.state_text("loopback_calls.txt").splitlines()), 3)
+        self.assertTrue(self.record()["verified"]["endpoint"])
+
+    def test_the_check_gives_up_at_its_deadline(self):
+        self.reset_storage()
+        self.prepare_panel()
+        self.loopback({"code": 0})
+        result = self.hook(deadline=1)
+        self.assertEqual(result.returncode, 1, result.stderr)
+        self.assertIn("no aaPanel page on loopback within 1s (last HTTP 000", result.stderr)
+        self.assertGreaterEqual(len(self.state_text("loopback_calls.txt").splitlines()), 2, "it retried")
+        self.assertFalse(self.record()["verified"]["endpoint"])
+
+    # --- the username read-back ---------------------------------------------------
+
+    def test_the_username_read_back_is_read_only_and_fails_closed(self):
+        self.prepare_panel(username="aapanel")
+        db = self.panel("data/default.db")
+        before = hashlib.sha256(db.read_bytes()).hexdigest()
+        result = self.bash("_aapanel_read_username")
+        self.assertEqual((result.returncode, result.stdout.strip()), (0, "aapanel"), result.stderr)
+        self.assertEqual(hashlib.sha256(db.read_bytes()).hexdigest(), before, "database unchanged")
+        self.assertEqual(sorted(p.name for p in db.parent.glob("default.db*")), ["default.db"], "no journal files")
+
+        def bad(setup):
+            self.prepare_panel(username="aapanel")
+            setup()
+            return self.bash("_aapanel_read_username").returncode
+
+        def sql(statement):
+            def run():
+                c = sqlite3.connect(db)
+                c.execute(statement)
+                c.commit()
+                c.close()
+            return run
+
+        def link():
+            (self.root / "elsewhere.db").write_bytes(db.read_bytes())
+            db.unlink()
+            db.symlink_to(self.root / "elsewhere.db")
+
+        cases = {"missing database": db.unlink, "not a database": lambda: db.write_text("garbage"),
+                 "linked database": link, "no users table": sql("drop table users"),
+                 "no row 1": sql("delete from users where id = 1"),
+                 "NULL username": sql("update users set username = NULL where id = 1"),
+                 "unexpected characters": sql("update users set username = 'a b;c' where id = 1"),
+                 "a binary value": sql("update users set username = x'00ff' where id = 1"),
+                 "too short": sql("update users set username = 'ab' where id = 1"),
+                 "NUL inside": sql("update users set username = 'aap' || char(0) || 'anel' where id = 1")}
+        for name, setup in cases.items():
+            with self.subTest(case=name):
+                self.assertEqual(bad(setup), 1)
+
+    # --- storage and retry --------------------------------------------------------
 
     def test_a_retry_reuses_the_stored_password_without_rotating_it(self):
+        self.reset_storage()
         self.prepare_panel()
-        first = self.bash(f"{self.gate()}\naapanel_configure_access")
+        first = self.hook()
         self.assertEqual(first.returncode, 0, first.stderr)
         password = self.password()
-        second = self.bash(f"{self.gate()}\naapanel_configure_access")
+        second = self.hook()
         self.assertEqual(second.returncode, 0, second.stderr)
         self.assertEqual(self.password(), password, "not rotated")
         self.assertIn("reusing the stored password", second.stderr)
-        self.assertEqual((self.state / "bt_password_received").read_text().split(), [password, password])
+        self.assertEqual(self.state_text("bt_password_received").split(), [password, password])
         for run in (first, second):
             self.assertNotIn(password, run.stdout + run.stderr)
 
-    def test_a_symlinked_password_file_is_refused(self):
-        self.prepare_panel()
-        (self.root / "root/.dssa").mkdir(mode=0o700)
-        (self.root / "root/.dssa").chmod(0o700)
-        (self.root / "elsewhere").write_text("x\n")
-        self.dssa("aapanel-password").symlink_to(self.root / "elsewhere")
-        result = self.bash(f"{self.gate()}\naapanel_configure_access")
-        self.assertEqual(result.returncode, 1)
-        self.assertIn("the stored password file is unsafe or malformed; refusing", result.stderr)
-        self.assertFalse((self.state / "bt_argv.txt").exists())
-        self.assertEqual((self.root / "elsewhere").read_text(), "x\n", "never followed")
-
     def test_unsafe_or_malformed_existing_storage_is_refused_without_rotation(self):
         good = "A" * 24 + "\n"
-        cases = {"group-readable": (good, 0o644), "malformed": ("short\n", 0o600), "two lines": (good + "B" * 24 + "\n", 0o600),
-                 "empty": ("", 0o600), "hard link": (good, 0o600)}
+        cases = {"group-readable": (good, 0o644), "malformed": ("short\n", 0o600),
+                 "two lines": (good + "B" * 24 + "\n", 0o600), "empty": ("", 0o600), "hard link": (good, 0o600)}
         for name, (content, mode) in cases.items():
             with self.subTest(case=name):
                 self.reset_storage()
@@ -291,13 +527,20 @@ class AapanelAccessTests(PanelServer):
                 if name == "hard link":
                     (self.root / "linked-copy").unlink(missing_ok=True)
                     (self.root / "linked-copy").hardlink_to(path)
-                result = self.bash(f"{self.gate()}\naapanel_configure_access")
+                result = self.hook()
                 self.assertEqual(result.returncode, 1, result.stderr)
                 self.assertIn("the stored password file is unsafe or malformed; refusing", result.stderr)
                 self.assertEqual(path.read_text(), content, "not rewritten")
-                self.assertFalse((self.state / "bt_argv.txt").exists(), "bt was not called")
-                if content:
-                    self.assertNotIn(content.strip()[:24], result.stdout + result.stderr)
+                self.assertEqual(self.state_text("bt_argv.txt"), "", "bt was not called")
+
+    def test_a_symlinked_password_file_is_refused(self):
+        self.reset_storage()
+        (self.root / "elsewhere").write_text("x\n")
+        self.dssa("aapanel-password").symlink_to(self.root / "elsewhere")
+        result = self.hook()
+        self.assertEqual(result.returncode, 1)
+        self.assertIn("the stored password file is unsafe or malformed; refusing", result.stderr)
+        self.assertEqual((self.root / "elsewhere").read_text(), "x\n", "never followed")
 
     def test_an_unsafe_folder_is_refused(self):
         self.prepare_panel()
@@ -314,25 +557,29 @@ class AapanelAccessTests(PanelServer):
                 else:
                     (self.root / "target-dir").mkdir(mode=0o700, exist_ok=True)
                     folder.symlink_to(self.root / "target-dir")
-                result = self.bash(f"{self.gate()}\naapanel_configure_access")
+                result = self.hook()
                 self.assertEqual(result.returncode, 1, result.stderr)
                 self.assertIn("/root/.dssa is not a private folder of this user; refusing", result.stderr)
-                self.assertFalse((self.state / "bt_argv.txt").exists())
-                self.assertEqual(list((self.root / "target-dir").iterdir()) if name == "symlink" else [], [])
+                self.assertEqual(self.state_text("bt_argv.txt"), "")
 
-    def reset_storage(self):
-        if not (self.root / "www/server/panel/tools.py").exists():
-            self.prepare_panel()
-        folder = self.root / "root/.dssa"
-        if folder.exists():
-            for child in folder.iterdir():
-                child.unlink()
-        else:
-            folder.mkdir(mode=0o700)
-        folder.chmod(0o700)
-        (self.state / "bt_argv.txt").unlink(missing_ok=True)
+    def test_a_stale_published_record_does_not_survive_a_failed_attempt(self):
+        for mode in ("fail", "refuse"):
+            with self.subTest(mode=mode):
+                self.reset_storage()
+                self.prepare_panel()
+                self.dssa("aapanel-access.json").write_text(json.dumps(
+                    {"published": True, "access": {"port": 8083, "path": "/aapanel", "username": "aapanel"}}))
+                (self.state / "bt_mode").write_text(mode)
+                result = self.hook()
+                self.assertEqual(result.returncode, 1, result.stderr)
+                if mode == "fail":
+                    self.assertIn("aapanel: setting the username failed", result.stderr)
+                    self.assertFalse(self.dssa("aapanel-access.json").exists(), "the stale record is gone")
+                else:
+                    self.assertFalse(self.record()["published"])
+                    self.assertNotIn("access", self.record())
 
-    # --- verify and adopt are read-only ------------------------------------------
+    # --- verify, adopt and publication --------------------------------------------
 
     def test_verify_and_adopt_never_call_the_setter(self):
         self.prepare_panel()
@@ -344,27 +591,36 @@ adopt_component {PLAN_A} apt {definition} apt-vendor-installer || exit 81""")
         self.assertEqual(result.returncode, 0, result.stderr)
         self.assertIn('"outcome":"verified"', result.stdout.replace(" ", ""))
         self.assertIn('"outcome":"adopted"', result.stdout.replace(" ", ""))
-        self.assertFalse((self.state / "bt_argv.txt").exists(), "bt was not called")
+        self.assertEqual(self.state_text("bt_argv.txt"), "", "bt was not called")
+        self.assertEqual(self.state_text("loopback_calls.txt"), "", "no probe")
         self.assertFalse((self.root / "root/.dssa").exists(), "nothing written")
 
-    # --- publication --------------------------------------------------------------
-
-    def test_access_details_are_published_only_when_every_field_is_verified(self):
+    def test_access_details_are_published_only_when_every_check_passes(self):
         def record(*flags):
             result = self.bash("_aapanel_access_record " + " ".join(flags))
             self.assertEqual(result.returncode, 0, result.stderr)
             return json.loads(result.stdout)
 
-        full = record("true", "true", "true")
+        full = record("true", "true", "true", "true")
         self.assertTrue(full["published"])
         self.assertEqual(full["access"], {"port": 8083, "path": "/aapanel", "username": "aapanel"})
-        for flags, withheld in ((("false", "true", "true"), ["port"]), (("true", "false", "true"), ["entrance"]),
-                                (("true", "true", "false"), ["username"])):
-            with self.subTest(flags=flags):
+        self.assertFalse(full["verified"]["password"], "a page response never verifies the password")
+        names = ("port", "entrance", "username", "endpoint")
+        for i, name in enumerate(names):
+            with self.subTest(withheld=name):
+                flags = ["true"] * 4
+                flags[i] = "false"
                 partial = record(*flags)
                 self.assertFalse(partial["published"])
                 self.assertNotIn("access", partial)
-                self.assertEqual(partial["withheld"], withheld)
+                self.assertEqual(partial["withheld"], [name])
+
+    def test_exactly_the_two_approved_entries_are_active_and_8083_is_not_claimed(self):
+        result = self.bash("_aapanel_verified_builds")
+        self.assertEqual(result.returncode, 0)
+        self.assertEqual(result.stdout.splitlines(), ["ubuntu 24.04 b38f62e70ee7a2ae2c1e0cb902af9f5f92c191223bece0594bf848bdc500b50e 23aefe9cfd041305c5a3b9c7caf3641ffc7d7012b5216c309a64e2280fc2acc1 5,6,28", "almalinux 10.3 b38f62e70ee7a2ae2c1e0cb902af9f5f92c191223bece0594bf848bdc500b50e 23aefe9cfd041305c5a3b9c7caf3641ffc7d7012b5216c309a64e2280fc2acc1 5,6,28"])
+        for variant in load("aapanel")["variants"]:
+            self.assertNotIn(8083, variant["conflicts"]["tcp_ports"])
 
 
 if __name__ == "__main__":

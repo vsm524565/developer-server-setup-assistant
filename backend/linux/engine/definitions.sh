@@ -161,7 +161,7 @@ def valid_platform:
 
 def valid_variant:
   only(["variant_id","support","platform","detection","conflicts",
-        "steps","verification","rollback","hooks","requirements"])
+        "steps","verification","rollback","hooks","requirements","install_disclosure"])
   and has_all(["variant_id","support","platform","detection","conflicts",
                "steps","verification","rollback"])
   and (.variant_id | str(id_re))
@@ -180,6 +180,11 @@ def valid_variant:
   and (.verification | type == "array" and length > 0 and all(.[]; valid_check))
   and (.rollback | only(["created_paths"]) and (.created_paths | safe_paths))
   and ((.hooks // {}) | only(["precheck","verify","setup"]) and all(.[]; str(hook_re)))
+  # Panels: host changes the vendor installer was observed to make; shown
+  # in the plan and accepted separately at approval.
+  and ((has("install_disclosure") | not)
+       or ((.detection | type == "object") and .detection.state == "panel_present"
+           and (.install_disclosure | str("^[A-Za-z0-9 .,:;()/-]{20,500}$"))))
   # 4.36: packages that must match the running kernel (dnf only).
   and ((.requirements // {}) | only(["running_kernel_packages","fresh_server","conflicting_packages",
                                      "min_ram_mb","min_disk_mb","min_swap_mb","fqdn_hostname"])
@@ -343,6 +348,10 @@ def decide($p; $f; $panels; $ports):
                                  "Not reversible: take a VM snapshot first. The panel takes over the web server, PHP, databases and mail."]; $v)
               | .details = {panel: $v.detection.panel,
                             reversible: ([$v.steps[] | select(.type == "vendor_installer" and has("uninstall_url"))] | length > 0)}
+              | if $v.install_disclosure then
+                  .details.disclosure = $v.install_disclosure
+                  | .reasons += ["Host changes by the vendor installer (accept them separately at approval): \($v.install_disclosure)"]
+                else . end
             else result("INSTALL"; ["No conflicts found by definition checks."]; $v)
             end
         end

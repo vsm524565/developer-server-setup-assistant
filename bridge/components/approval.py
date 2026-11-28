@@ -30,6 +30,7 @@ from bridge.components.plan import (
     PLAN_ID_RE,
     PlanError,
     changed_definitions,
+    disclosure_mismatches,
     validate_plan_document,
 )
 
@@ -224,6 +225,12 @@ def preflight_plan(plan_bytes, current_host_keys, now=None, definitions_dir=None
         changed = changed_definitions(plan, definitions_dir)
         if changed:
             issues.append(f"Definitions changed since planning: {', '.join(changed)}")
+        # Panels: the installer disclosure the operator accepts must be the
+        # one the selected definition variant declares.
+        mismatched = disclosure_mismatches(plan, definitions_dir)
+        if mismatched:
+            issues.append("Installer host-change disclosure does not match the definition: "
+                          + ", ".join(mismatched))
 
         if plan["target"]["host_key_sha256"] not in set(current_host_keys):
             issues.append("Target host key no longer matches known_hosts.")

@@ -5,7 +5,10 @@ same confirmations:
 - REMOVE: always;
 - ADOPT: always (it changes what DSSA may later remove);
 - UPDATE: when it restarts a running service or cannot be undone;
-- INSTALL of a control panel (4.48): always.
+- INSTALL of a control panel (4.48): always; a panel whose installer makes
+  disclosed host changes (SELinux, firewall) also needs those accepted, by
+  typing "<component>-host-changes". The disclosure is in the plan, so the
+  acceptance is bound to the plan's hash like the approval.
 Drafts are confirmed at plan time (4.34) and are not listed here.
 """
 
@@ -38,6 +41,9 @@ def risky_steps(plan, include_drafts=False):
             if not details.get("reversible"):
                 warnings.append("Not reversible: the panel takes over the server. Take a VM snapshot first.")
             out.append((step["component"], "install this control panel", warnings))
+            if details.get("disclosure"):
+                out.append((f'{step["component"]}-host-changes', "accept these host changes by the vendor installer",
+                            [f'Host changes: {details["disclosure"]}']))
             continue
         if action == "REMOVE":
             out.append((step["component"], "remove it", warnings))

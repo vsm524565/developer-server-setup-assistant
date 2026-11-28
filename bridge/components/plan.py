@@ -6,6 +6,7 @@ Python never re-decides a plan.
 """
 
 import hashlib
+import json
 import os
 import re
 from pathlib import Path
@@ -37,6 +38,8 @@ OPERATION_ACTIONS = {
     "update": frozenset({"UPDATE", "SKIP", "BLOCKED"}),
 }
 PANEL_DETAILS_KEYS = frozenset({"panel", "reversible"})
+# A panel step may also carry the installer's observed host changes.
+PANEL_DISCLOSURE_RE = re.compile(r"^[A-Za-z0-9 .,:;()/-]{20,500}$")
 # What a REMOVE (4.42) or UPDATE (4.43) step carries.
 DETAILS_KEYS = {
     "REMOVE": frozenset({
@@ -145,7 +148,10 @@ def validate_plan_document(plan):
         elif "details" in step:
             # Panels (4.48): an install step may say which panel it is.
             details = step["details"]
-            _require(isinstance(details, dict) and set(details) == PANEL_DETAILS_KEYS
+            _require(isinstance(details, dict)
+                     and set(details) in (PANEL_DETAILS_KEYS, PANEL_DETAILS_KEYS | {"disclosure"})
+                     and (isinstance(details.get("disclosure", ""), str)
+                          and ("disclosure" not in details or PANEL_DISCLOSURE_RE.fullmatch(details["disclosure"])))
                      and isinstance(details["reversible"], bool)
                      and isinstance(details["panel"], str) and COMPONENT_RE.fullmatch(details["panel"]),
                      f"{where}: unexpected details")
@@ -234,6 +240,47 @@ def definition_digest(path):
     """SHA-256 of a definition file's exact text, as the backend computes it."""
 
     return "sha256:" + hashlib.sha256(Path(path).read_bytes().rstrip(b"\n")).hexdigest()
+
+
+def disclosure_mismatches(plan, directory=None):
+    """Runnable install steps whose panel details or disclosure differ from
+    what their selected definition variant declares."""
+
+    directory = Path(directory or DEFAULT_DEFINITIONS_DIR)
+    out = []
+    for step in plan["steps"]:
+        component = step["component"]
+        if component not in plan["runnable"]:
+            continue
+        details = step.get("details")
+        details_dict = details if isinstance(details, dict) else {}
+        if step.get("action") != "INSTALL":
+            if "disclosure" in details_dict:
+                out.append(component)
+            continue
+        path = directory / f"{component}.json"
+        if not path.is_file():
+            if "panel" in details_dict or "disclosure" in details_dict:
+                out.append(component)
+            continue
+        try:
+            definition = json.loads(path.read_text())
+            (variant,) = [
+                v for v in definition["variants"]
+                if v.get("variant_id") == step.get("variant_id")
+            ]
+            expected = variant.get("install_disclosure")
+        except (OSError, ValueError, KeyError, TypeError, AttributeError):
+            out.append(component)
+            continue
+        if expected is not None:
+            if (not isinstance(details, dict)
+                    or details.get("panel") != component
+                    or details.get("disclosure") != expected):
+                out.append(component)
+        elif "disclosure" in details_dict:
+            out.append(component)
+    return out
 
 
 def changed_definitions(plan, directory=None):

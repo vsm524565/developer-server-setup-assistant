@@ -122,7 +122,12 @@ class PlanTests(PanelServer):
                         continue
                     self.assertEqual(entry["decision"], "INSTALL", entry["reasons"])
                     self.assertEqual(entry["action"], "REVIEW", "draft until the lab run")
-                    self.assertEqual(entry["details"], {"panel": panel, "reversible": False})
+                    expected_details = {"panel": panel, "reversible": False}
+                    if manager == "dnf" and panel == "aapanel":
+                        dnf_variant = next(v for v in load(panel)["variants"]
+                                           if v["platform"]["package_manager"] == "dnf")
+                        expected_details["disclosure"] = dnf_variant["install_disclosure"]
+                    self.assertEqual(entry["details"], expected_details)
                     self.assertTrue(any("Not reversible" in r for r in entry["reasons"]))
 
     def test_2_fresh_server_blocks(self):

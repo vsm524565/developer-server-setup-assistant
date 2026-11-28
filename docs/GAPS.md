@@ -27,3 +27,12 @@
   `pending` sub-state copy ("Remote key removal was not confirmed"). The
   spec has no key-present row state. Consider one, or neutral row copy.
   See `bridge/webui/pending_cleanup_view.py` in `STATES`.
+
+- [LOW] The aaPanel setup log says the password is set even though an
+  exit-zero refusal is possible. Use “password submitted, login unconfirmed”
+  in `aapanel_configure_access` to match the access record.
+
+- [LOW] Apply validates the approved plan hash and current definition digests.
+  `check_approval` could also repeat the installer disclosure check to reject
+  an unexpired approval minted by older code against the same definition.
+  Re-plan and approve again when carrying an approval across this change.

@@ -30,6 +30,8 @@ REQUIREMENT_KEYS = ("running_kernel_packages", "fresh_server", "conflicting_pack
 CONFIG_TEST_COMMANDS = frozenset({"nginx -t"})
 
 ID_RE = re.compile(r"^[a-z][a-z0-9_-]{0,63}$")
+# Panels: observed host changes by the vendor installer (plan disclosure).
+DISCLOSURE_RE = re.compile(r"^[A-Za-z0-9 .,:;()/-]{20,500}$")
 OS_ID_RE = re.compile(r"^[a-z][a-z0-9._-]{0,31}$")
 VERSION_RE = re.compile(r"^[0-9][0-9.]{0,15}$")
 PACKAGE_RE = re.compile(r"^[a-z0-9][a-z0-9+._-]{0,127}$")
@@ -451,7 +453,7 @@ def _variant(value, where):
             "variant_id", "support", "platform", "detection",
             "conflicts", "steps", "verification", "rollback",
         ),
-        optional=("hooks", "requirements"),
+        optional=("hooks", "requirements", "install_disclosure"),
     )
 
     platform = _platform(value["platform"], f"{where}.platform")
@@ -491,6 +493,11 @@ def _variant(value, where):
         _fail(f"{where}.detection", "panel_present needs the panel's name, and only it")
     if "panel" in detection:
         _text(detection["panel"], f"{where}.detection.panel", ID_RE)
+    # Checked once detection itself is valid (its state is read here).
+    if "install_disclosure" in value:
+        _text(value["install_disclosure"], f"{where}.install_disclosure", DISCLOSURE_RE)
+        if state != "panel_present":
+            _fail(f"{where}.install_disclosure", "only a control panel variant discloses installer host changes")
     rollback = _object(
         value["rollback"], f"{where}.rollback",
         required=("created_paths",),

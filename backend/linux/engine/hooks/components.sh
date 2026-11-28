@@ -109,61 +109,147 @@ verify_panel_directadmin() { _dssa_verify_panel directadmin; }
 # --- aaPanel access (docs/design/aapanel-vendor-interface.md) ---------------------
 #
 # aapanel_configure_access  setup (a step, after the vendor installer):
-#   set user aapanel, a generated password, entrance /aapanel and port 8083
-#   through the vendor's stdin CLI (bt 6, 5, 28, 8), then read port and
-#   entrance back. Disabled unless the installed bt wrapper and tools.py
-#   match a verified build below. The password stays in the root-only
-#   /root/.dssa/aapanel-password (reused on a retry, never rotated); it is
-#   fed to bt 5 as stdin from that file, never through argv or the
-#   environment, and all vendor output is discarded (bt 5 prints it).
-#   Access details are published only when every required field is
-#   verified; a non-secret record goes to /root/.dssa/aapanel-access.json.
+#   on a verified build only, set user aapanel (bt 6), a generated password
+#   (bt 5) and entrance /aapanel (bt 28) through the vendor's stdin CLI, then
+#   read every field back and wait for the panel's loopback page. bt 8 (port,
+#   with vendor firewall changes) is never run, so the port stays the one the
+#   vendor picked and access details stay withheld. The password stays in the
+#   root-only /root/.dssa/aapanel-password (reused on a retry, never rotated)
+#   and reaches bt 5 only as stdin from that file, in its own session (no
+#   controlling terminal), with tracing off and all vendor output discarded.
+#   A non-secret record goes to /root/.dssa/aapanel-access.json.
 
 DSSA_AAPANEL_USER=aapanel
 DSSA_AAPANEL_ENTRANCE=/aapanel
-DSSA_AAPANEL_PORT=8083
+DSSA_AAPANEL_PORT=8083          # the published port; DSSA does not set it yet
+DSSA_AAPANEL_READY_DEADLINE=60  # seconds to wait for the loopback page
+DSSA_AAPANEL_READY_INTERVAL=2
+DSSA_AAPANEL_UA='Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/130.0 Safari/537.36'
+# The exact text that identifies aaPanel's own page (case-sensitive),
+# observed on both lab builds (Ubuntu 24.04 and AlmaLinux 10.3, aaPanel
+# 8.0.8). Empty refuses the run before any change.
+DSSA_AAPANEL_PAGE_MARKER='<title>aaPanel Linux panel</title>'
 
-# Verified builds, one per line: "<bt wrapper sha256> <tools.py sha256> <ops>",
-# ops a comma list of the bt operations proven on that build (5,6,28 and,
-# only once its firewall changes are approved, 8). Empty: no build has been
-# verified on a DSSA lab VM yet, so the setter never runs.
-_aapanel_verified_builds() { :; }
+# Verified builds, one per line:
+#   "<os id> <version> <bt wrapper sha256> <tools.py sha256> <ops>"
+# <version> must equal VERSION_ID exactly (an untested minor release never
+# matches); <ops> is a comma list from 5,6,28 (8 is never run here).
+# aaPanel 8.0.8 (see the interface document). Both active since 2026-11-28
+# (Vivek's approval for each). AlmaLinux 10.3 plans also disclose the
+# installer's SELinux and firewalld changes, accepted at approval.
+_aapanel_verified_builds() {
+    printf '%s\n' \
+        "ubuntu 24.04 b38f62e70ee7a2ae2c1e0cb902af9f5f92c191223bece0594bf848bdc500b50e 23aefe9cfd041305c5a3b9c7caf3641ffc7d7012b5216c309a64e2280fc2acc1 5,6,28" \
+        "almalinux 10.3 b38f62e70ee7a2ae2c1e0cb902af9f5f92c191223bece0594bf848bdc500b50e 23aefe9cfd041305c5a3b9c7caf3641ffc7d7012b5216c309a64e2280fc2acc1 5,6,28"
+}
 
 _aapanel_panel_dir() { printf '%s\n' "${DSSA_ROOT:-}/www/server/panel"; }
 
-# The ops allowed for the installed build, or nothing (gate closed).
-_aapanel_allowed_ops() {
-    local bt tools wrapper_sha tools_sha a b ops
+# Sets AAPANEL_BT (the resolved, hash-verified wrapper, run by absolute
+# path) and AAPANEL_OPS for an allowlisted OS and build; fails otherwise.
+_aapanel_gate() {
+    local bt tools wrapper_sha tools_sha os_id os_ver id ver a b ops line
+    AAPANEL_BT="" AAPANEL_OPS=""
+    os_id="$(. "${DSSA_ROOT:-}/etc/os-release" 2>/dev/null && printf '%s' "${ID:-}")"
+    os_ver="$(. "${DSSA_ROOT:-}/etc/os-release" 2>/dev/null && printf '%s' "${VERSION_ID:-}")"
+    [[ -n "$os_id" && -n "$os_ver" ]] || return 1
     bt="$(command -v bt 2>/dev/null)" || return 1
-    bt="$(readlink -f -- "$bt")" && [[ -f "$bt" ]] || return 1
+    bt="$(readlink -f -- "$bt")" && [[ "$bt" == /* && -f "$bt" && -x "$bt" ]] || return 1
     tools="$(_aapanel_panel_dir)/tools.py"
     [[ -f "$tools" && ! -L "$tools" ]] || return 1
     wrapper_sha="$(sha256sum -- "$bt" | awk '{print $1}')" || return 1
     tools_sha="$(sha256sum -- "$tools" | awk '{print $1}')" || return 1
-    while read -r a b ops; do
-        [[ "$a" == "$wrapper_sha" && "$b" == "$tools_sha" && -n "$ops" ]] && { printf '%s\n' "$ops"; return 0; }
+    while read -r id ver a b ops; do
+        [[ "$id" == "$os_id" && "$os_ver" == "$ver" ]] || continue
+        [[ "$a" == "$wrapper_sha" && "$b" == "$tools_sha" ]] || continue
+        # Only the operations this adapter supports.
+        ops="$(tr ',' '\n' <<< "$ops" | grep -xE '5|6|28' | paste -sd, -)"
+        [[ -n "$ops" ]] || return 1
+        AAPANEL_BT="$bt" AAPANEL_OPS="$ops"
+        return 0
     done < <(_aapanel_verified_builds)
     return 1
 }
 
-# One vendor operation with its input on stdin (no PTY); both output
-# streams are discarded so a printed secret never reaches DSSA.
+# One vendor operation: input on stdin, its own session (no controlling
+# terminal), the verified wrapper by absolute path, all output discarded.
 _aapanel_op() {
-    local op="$1"
-    bt "$op" >/dev/null 2>&1
+    setsid -w "$AAPANEL_BT" "$1" >/dev/null 2>&1
 }
 
 # Read-back of one non-secret field file. Fails closed: a symlink, a
-# non-regular or oversized file, more than one line, or a value outside
-# $2 (an extended regex) is unreadable, never a match.
+# non-regular or oversized file, any byte other than printable ASCII and a
+# newline (bash would silently drop a NUL), more than one line, or a value
+# outside $2 (an extended regex) is unreadable, never a match.
 _aapanel_read_field() {
-    local file="$(_aapanel_panel_dir)/data/$1" re="$2" size
+    local file="$(_aapanel_panel_dir)/data/$1" re="$2" size other
     local -a lines=()
     [[ -f "$file" && ! -L "$file" ]] || return 1
     size="$(stat -c %s -- "$file" 2>/dev/null)" && (( size <= 128 )) || return 1
+    other="$(LC_ALL=C tr -d '\040-\176\n' < "$file" | wc -c)" && [[ "$other" == 0 ]] || return 1
     mapfile -t lines < "$file" || return 1
     (( ${#lines[@]} == 1 )) && [[ "${lines[0]}" =~ $re ]] || return 1
     printf '%s\n' "${lines[0]}"
+}
+
+# users.username for id 1 from data/default.db, opened read-only
+# (SQLite mode=ro). Fails closed on a missing or linked database, a missing
+# table or row, NULL or an unexpected value.
+_aapanel_read_username() {
+    local db
+    db="$(_aapanel_panel_dir)/data/default.db"
+    [[ -f "$db" && ! -L "$db" ]] || return 1
+    command -v python3 >/dev/null 2>&1 || return 1
+    python3 -I - "$db" <<'PY'
+import re, sqlite3, sys, urllib.parse
+try:
+    c = sqlite3.connect("file:%s?mode=ro" % urllib.parse.quote(sys.argv[1]), uri=True)
+    rows = c.execute("SELECT username FROM users WHERE id = 1").fetchall()
+    c.close()
+except Exception:
+    sys.exit(1)
+if len(rows) != 1 or not isinstance(rows[0][0], str) or not re.fullmatch(r"[A-Za-z0-9_.,]{3,64}", rows[0][0]):
+    sys.exit(1)
+print(rows[0][0])
+PY
+}
+
+# One direct loopback request: prints the HTTP code, curl's exit status and
+# whether the body holds the aaPanel page marker (yes/no). No curl config
+# file (-q), no proxy (environment cleared, --noproxy), only the expected
+# scheme, no redirects. The body goes to a private file that is removed.
+# The panel answers non-browser clients with a plain 404 (lab observation).
+_aapanel_probe() {
+    local url="$1" dir="$2" scheme="${1%%://*}" body code rc marker=no
+    body="$(umask 077 && mktemp -- "$dir/.aapanel-probe.XXXXXX")" || return 1
+    code="$(env -u http_proxy -u https_proxy -u HTTP_PROXY -u HTTPS_PROXY -u ALL_PROXY -u all_proxy \
+                -u NO_PROXY -u no_proxy -u CURL_HOME \
+            curl -q -sk --noproxy '*' --proto "=$scheme" --max-redirs 0 --max-time 5 -A "$DSSA_AAPANEL_UA" \
+                 -o "$body" -w '%{http_code}' -- "$url" 2>/dev/null)"
+    rc=$?
+    [[ "$code" =~ ^[0-9]{3}$ ]] || code=000
+    [[ -n "$DSSA_AAPANEL_PAGE_MARKER" ]] && grep -qF -- "$DSSA_AAPANEL_PAGE_MARKER" "$body" 2>/dev/null && marker=yes
+    rm -f -- "$body"
+    printf '%s %s %s\n' "$code" "$rc" "$marker"
+}
+
+# Wait for the aaPanel page (a complete transfer, HTTP 200, the page
+# marker, no redirect) on the read-back port and entrance, within the deadline.
+_aapanel_ready() {
+    local scheme="$1" port="$2" path="$3" dir="$4" code rc marker start=$SECONDS
+    if [[ -z "$DSSA_AAPANEL_PAGE_MARKER" ]]; then
+        echo "aapanel: no observed aaPanel page marker is recorded yet; the page cannot be verified" >&2
+        return 1
+    fi
+    while :; do
+        read -r code rc marker <<< "$(_aapanel_probe "$scheme://127.0.0.1:$port$path" "$dir")"
+        [[ "$rc" == 0 && "$code" == 200 && "$marker" == yes ]] && return 0
+        (( SECONDS - start >= DSSA_AAPANEL_READY_DEADLINE )) && {
+            echo "aapanel: no aaPanel page on loopback within ${DSSA_AAPANEL_READY_DEADLINE}s (last HTTP $code, curl status $rc, aaPanel page: $marker)" >&2
+            return 1
+        }
+        sleep "$DSSA_AAPANEL_READY_INTERVAL"
+    done
 }
 
 # Owner, mode and link count of a path, or nothing.
@@ -197,19 +283,22 @@ _aapanel_safe_secret() {
     line=""
 }
 
-# The non-secret access record: published only when port, entrance and
-# username are all verified. $1-$3: verified flags (true/false).
+# The non-secret access record. $1-$4: verified flags (true/false) for the
+# port (the published 8083), entrance, username and loopback page. The
+# password is never verified here: a page response cannot prove it.
 _aapanel_access_record() {
-    jq -cn --argjson port "$1" --argjson entrance "$2" --argjson user "$3" \
+    jq -cn --argjson port "$1" --argjson entrance "$2" --argjson user "$3" --argjson ready "$4" \
         --arg u "$DSSA_AAPANEL_USER" --arg e "$DSSA_AAPANEL_ENTRANCE" --argjson p "$DSSA_AAPANEL_PORT" '
-        {verified: {port: $port, entrance: $entrance, username: $user},
-         password_file: "/root/.dssa/aapanel-password"}
-        + if $port and $entrance and $user
+        {verified: {port: $port, entrance: $entrance, username: $user, endpoint: $ready, password: false},
+         password_file: "/root/.dssa/aapanel-password",
+         note: "The password was submitted on stdin; only a login can confirm it."}
+        + if $port and $entrance and $user and $ready
           then {published: true, access: {port: $p, path: $e, username: $u}}
           else {published: false,
                 withheld: [if $port | not then "port" else empty end,
                            if $entrance | not then "entrance" else empty end,
-                           if $user | not then "username" else empty end]}
+                           if $user | not then "username" else empty end,
+                           if $ready | not then "endpoint" else empty end]}
           end'
 }
 
@@ -221,25 +310,38 @@ _aapanel_write_record() {
     printf '%s\n' "$record" > "$tmp" && mv -f -T -- "$tmp" "$dir/aapanel-access.json" || { rm -f -- "$tmp"; return 1; }
 }
 
-# Note: conflicts.tcp_ports gains 8083 only when a verified build allows
-# operation 8 (DSSA does not claim the port before then).
+# Remove a stale access record (never a folder in its place).
+_aapanel_clear_record() {
+    local rec="$1/aapanel-access.json"
+    [[ -e "$rec" || -L "$rec" ]] || return 0
+    [[ -d "$rec" && ! -L "$rec" ]] && return 1
+    rm -f -- "$rec"
+}
+
 aapanel_configure_access() {
     local -
     set +x
-    local ops dir file password port entrance record
-    if ! ops="$(_aapanel_allowed_ops)"; then
-        echo "aapanel: access setup skipped: this aaPanel build is not verified for DSSA; access details withheld" >&2
-        return 0
-    fi
+    local AAPANEL_BT AAPANEL_OPS dir file password port entrance username record scheme
     dir="${DSSA_ROOT:-}/root/.dssa"
     file="$dir/aapanel-password"
-    _aapanel_safe_dir "$dir" || { echo "aapanel: /root/.dssa is not a private folder of this user; refusing" >&2; return 1; }
-    # A stale record must never outlive a new attempt.
-    if [[ -e "$dir/aapanel-access.json" || -L "$dir/aapanel-access.json" ]]; then
-        [[ -d "$dir/aapanel-access.json" && ! -L "$dir/aapanel-access.json" ]] &&
-            { echo "aapanel: the access record path is a folder; refusing" >&2; return 1; }
-        rm -f -- "$dir/aapanel-access.json" || return 1
+    if ! _aapanel_gate; then
+        # No earlier published details may outlive a gate miss.
+        if [[ -e "$dir/aapanel-access.json" || -L "$dir/aapanel-access.json" ]]; then
+            _aapanel_safe_dir "$dir" && _aapanel_clear_record "$dir" ||
+                { echo "aapanel: cannot clear a stale access record; refusing" >&2; return 1; }
+            echo "aapanel: cleared a stale access record" >&2
+        fi
+        echo "aapanel: access setup skipped: this OS and aaPanel build are not verified for DSSA; access details withheld" >&2
+        return 0
     fi
+    # The page cannot be verified without its marker: refuse before any
+    # password is created or any setter runs.
+    if [[ -z "$DSSA_AAPANEL_PAGE_MARKER" ]]; then
+        echo "aapanel: no observed aaPanel page marker is recorded; refusing before any change" >&2
+        return 1
+    fi
+    _aapanel_safe_dir "$dir" || { echo "aapanel: /root/.dssa is not a private folder of this user; refusing" >&2; return 1; }
+    _aapanel_clear_record "$dir" || { echo "aapanel: the access record path is a folder; refusing" >&2; return 1; }
     if [[ -e "$file" || -L "$file" ]]; then
         _aapanel_safe_secret "$file" ||
             { echo "aapanel: the stored password file is unsafe or malformed; refusing (repair it on the server)" >&2; return 1; }
@@ -255,40 +357,48 @@ aapanel_configure_access() {
         echo "aapanel: generated a password, stored root-only in /root/.dssa/aapanel-password" >&2
     fi
 
-    if [[ ",$ops," == *",6,"* ]]; then
+    if [[ ",$AAPANEL_OPS," == *",6,"* ]]; then
         printf '%s\n' "$DSSA_AAPANEL_USER" | _aapanel_op 6 || { echo "aapanel: setting the username failed" >&2; return 1; }
     fi
-    if [[ ",$ops," == *",5,"* ]]; then
+    if [[ ",$AAPANEL_OPS," == *",5,"* ]]; then
         _aapanel_op 5 < "$file" || { echo "aapanel: setting the password failed" >&2; return 1; }
     fi
-    if [[ ",$ops," == *",28,"* ]]; then
+    if [[ ",$AAPANEL_OPS," == *",28,"* ]]; then
         printf '%s\n' "$DSSA_AAPANEL_ENTRANCE" | _aapanel_op 28 || { echo "aapanel: setting the entrance failed" >&2; return 1; }
-    fi
-    if [[ ",$ops," == *",8,"* ]]; then
-        printf '%s\n' "$DSSA_AAPANEL_PORT" | _aapanel_op 8 || { echo "aapanel: setting the port failed" >&2; return 1; }
     fi
 
     # A refusal can exit 0: only a well-formed, matching read-back counts.
-    local port_ok=false entrance_ok=false
-    if port="$(_aapanel_read_field port.pl '^[0-9]{1,5}$')"; then
-        [[ "$port" == "$DSSA_AAPANEL_PORT" ]] && port_ok=true ||
-            echo "aapanel: port read-back does not show $DSSA_AAPANEL_PORT" >&2
+    local port_ok=false entrance_ok=false user_ok=false ready=false failed=false
+    # Decimal only: a leading zero (octal in bash arithmetic) is malformed.
+    if port="$(_aapanel_read_field port.pl '^[1-9][0-9]{0,4}$')" && (( 10#$port <= 65535 )); then
+        if [[ "$port" == "$DSSA_AAPANEL_PORT" ]]; then port_ok=true
+        else echo "aapanel: the panel uses a vendor-selected port, not $DSSA_AAPANEL_PORT; access details withheld" >&2; fi
     else
+        port=""; failed=true
         echo "aapanel: port read-back is missing or malformed" >&2
     fi
-    if entrance="$(_aapanel_read_field admin_path.pl '^/[A-Za-z0-9_-]{1,64}$')"; then
-        [[ "$entrance" == "$DSSA_AAPANEL_ENTRANCE" ]] && entrance_ok=true ||
-            echo "aapanel: entrance read-back does not show $DSSA_AAPANEL_ENTRANCE" >&2
+    if entrance="$(_aapanel_read_field admin_path.pl '^/[A-Za-z0-9_-]{1,64}$')" && [[ "$entrance" == "$DSSA_AAPANEL_ENTRANCE" ]]; then
+        entrance_ok=true
     else
-        echo "aapanel: entrance read-back is missing or malformed" >&2
+        [[ ",$AAPANEL_OPS," == *",28,"* ]] && failed=true
+        echo "aapanel: entrance read-back does not show $DSSA_AAPANEL_ENTRANCE" >&2
     fi
-    # No supported read-only username getter is known: never verified yet.
-    record="$(_aapanel_access_record "$port_ok" "$entrance_ok" false)" &&
+    entrance=""
+    if username="$(_aapanel_read_username)" && [[ "$username" == "$DSSA_AAPANEL_USER" ]]; then
+        user_ok=true
+    else
+        [[ ",$AAPANEL_OPS," == *",6,"* ]] && failed=true
+        echo "aapanel: username read-back does not show $DSSA_AAPANEL_USER" >&2
+    fi
+    username=""
+    if [[ -n "$port" && "$entrance_ok" == true ]]; then
+        scheme=http; [[ -e "$(_aapanel_panel_dir)/data/ssl.pl" ]] && scheme=https
+        if _aapanel_ready "$scheme" "$port" "$DSSA_AAPANEL_ENTRANCE" "$dir"; then
+            ready=true; echo "aapanel: the panel page answers on loopback ($scheme)" >&2
+        else failed=true; fi
+    fi
+    record="$(_aapanel_access_record "$port_ok" "$entrance_ok" "$user_ok" "$ready")" &&
         _aapanel_write_record "$dir" "$record" || { echo "aapanel: cannot write the access record" >&2; return 1; }
-    echo "aapanel: username has no read-only check yet; access details withheld" >&2
-    # A requested field that did not take is a failed configuration.
-    if [[ ",$ops," == *",28,"* && "$entrance_ok" != true ]] || [[ ",$ops," == *",8,"* && "$port_ok" != true ]]; then
-        return 1
-    fi
-    return 0
+    echo "aapanel: the password is set but unconfirmed until a login" >&2
+    [[ "$failed" == false ]]
 }

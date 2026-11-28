@@ -52,3 +52,121 @@ Fixtures may model the observed stdin interface, plaintext output on success,
 a refusal with exit 0, and port or entrance mismatch. Assert that no password
 reaches argv, exported environment, or DSSA logs, journals, summaries, job
 output or HTML. Fixtures do not establish installed-version compatibility.
+
+## Lab observations (2026-11-28)
+
+Observed on the DSSA lab VMs `ubuntu24` (Ubuntu 24.04, apt) and `alma10`
+(AlmaLinux 10.3, dnf). Each VM was restored to a clean panel snapshot and
+installed by DSSA with the gate closed. Only counts, exit codes, hashes and
+shapes were recorded: no password, entrance token, login URL or raw vendor
+output.
+
+| Item | ubuntu24 | alma10 |
+| --- | --- | --- |
+| Installer | `install_panel_en.sh`, 92,277 bytes, `sha256:e4d24d13…eea2a` | same |
+| Release | `g.version = '8.0.8'` in `class/common.py` | same |
+| `bt` | `/usr/bin/bt` resolves to `/etc/init.d/bt`, `b38f62e7…0b50e` (equal to `panel/init.sh`) | same |
+| `tools.py` | `23aefe9c…2acc1` | same |
+| Port | vendor-selected, single line (11749) | vendor-selected, single line (19025) |
+| Listener | process `webserver`, cwd under the panel folder | process `BT-Panel`, cwd under the panel folder |
+| Loopback | HTTPS (`data/ssl.pl` present); 200 with an aaPanel page only for a browser User-Agent | same |
+| Trial result | 16 of 16 checks passed | all approved checks passed (two probe failures fixed and re-run) |
+
+- **bt 6, 5 and 28** each read one stdin line, with no TTY, in their own
+  session. Exit-zero refusals (`/ab` for 28, `ab` for 6) left the setting
+  unchanged.
+- **bt 5** printed the password on one output line; it was discarded on
+  the server. The password appeared 0 times in process arguments or
+  environments, in the panel's logs and data, `/var/log` and the journal.
+- **Username:** `users.username` for `id = 1` in `data/default.db`, read
+  with SQLite `mode=ro`, changes nothing (database hash unchanged) and shows
+  `aapanel` after bt 6. The reserved-entrance list does not hold `/aapanel`.
+- **Non-browser clients** get a generic `404 Not Found` on every path, so
+  DSSA's check sends a fixed browser User-Agent.
+- **Login (2026-11-28):** Vivek signed in by hand as `aapanel` with the
+  stored generated password on both VMs, from the laptop at
+  `https://<VM>:<vendor port>/aapanel`, and the panel worked normally. Only
+  the result was recorded. Both panel ports were reachable through the
+  firewall (ufw on ubuntu24, firewalld on alma10).
+- **Unverified:** on alma10, the loopback response of the original entrance
+  was not checked with a browser User-Agent.
+
+## Adapter contract (aaPanel 8.0.8, operations 5, 6 and 28)
+
+`aapanel_configure_access` in `backend/linux/engine/hooks/components.sh`:
+
+- runs only for an allowlisted OS (ID plus the exact VERSION_ID: an untested
+  minor release never matches) and the hash pair of the resolved `bt` and
+  `tools.py`; it runs that resolved wrapper by absolute path and never runs
+  bt 8;
+- on a gate miss, removes any earlier access record and changes nothing else;
+- feeds the root-only password file to bt 5 as stdin under `setsid`, with
+  tracing off and all vendor output discarded;
+- fails closed on a missing, malformed or mismatched port, entrance or
+  username read-back, including any byte outside printable ASCII (a NUL
+  would otherwise be dropped silently) and a port with a leading zero
+  (parsed as decimal only);
+- waits, within a bounded deadline, for a complete transfer (curl exit 0),
+  HTTP 200 and the page marker on `https://127.0.0.1:<port>/aapanel`. The
+  request uses no curl config file (`-q`) and no proxy (proxy variables
+  cleared, `--noproxy '*'`), only the expected scheme, a fixed browser
+  User-Agent and no redirects, and the body is discarded;
+- withholds the access details while the port is vendor-selected, which is
+  always the case without bt 8, and records the password as unconfirmed.
+
+Allowlist entries. **Ubuntu 24.04 is active** since 2026-11-28 (Vivek's
+approval, before its first enabled lab run). First enabled run, 2026-11-28,
+plan `50264ace-d931-4bfa-adf8-10ed3531770f` on a clean `ubuntu24` snapshot:
+exit 0, installer output suppressed, password generated root-only, bt 6/5/28
+applied, loopback page verified over HTTPS, access details withheld for the
+vendor-selected port; 0 credential matches in the saved run files. Vivek
+then signed in by hand with the DSSA-stored password (login OK). The
+server-side access record was not read back separately.
+
+**AlmaLinux 10.3 is active** since 2026-11-28 (Vivek's approval, before its
+first enabled lab run, chosen ahead of a separate Codex review of the dnf
+disclosure). First enabled run, 2026-11-28, plan
+`e6ed1d19-42a6-4226-a722-367dfc31680a` on a clean `alma10` snapshot: the
+plan carried the dnf disclosure (equal to the definition variant's) and was
+approved, so the `aapanel-host-changes` acceptance was typed; exit 0,
+installer output suppressed, bt 6/5/28 applied, loopback page verified over
+HTTPS; 0 credential matches in the saved run files. The access record shows
+port false (vendor-selected), entrance, username and endpoint true,
+password false, published false, withheld `["port"]`; the password file is
+`600 root`, 25 bytes. Afterwards SELinux was Permissive and firewalld listed
+20, 21, 22, 80, 443, the panel port and 39000-40000/tcp, exactly as
+disclosed. Vivek then signed in by hand with the DSSA-stored password
+(login OK). The active entries in `_aapanel_verified_builds`:
+
+```
+ubuntu 24.04 b38f62e70ee7a2ae2c1e0cb902af9f5f92c191223bece0594bf848bdc500b50e 23aefe9cfd041305c5a3b9c7caf3641ffc7d7012b5216c309a64e2280fc2acc1 5,6,28
+almalinux 10.3 b38f62e70ee7a2ae2c1e0cb902af9f5f92c191223bece0594bf848bdc500b50e 23aefe9cfd041305c5a3b9c7caf3641ffc7d7012b5216c309a64e2280fc2acc1 5,6,28
+```
+
+## Required before enabling
+
+- **Page marker (observed, 2026-11-28):** one approved, read-only loopback
+  HTTPS GET with the adapter's browser User-Agent returned HTTP 200 and the
+  title `<title>aaPanel Linux panel</title>` on both ubuntu24 and alma10
+  (curl exit 0 on alma10). It is the shared constant
+  `DSSA_AAPANEL_PAGE_MARKER`; an empty marker refuses the run before any
+  password is created or any setter runs.
+- **dnf disclosure before Apply (done, 2026-11-28):** the dnf variant's
+  `install_disclosure` names the observed changes (SELinux from Enforcing
+  to Permissive; firewalld ports 20, 21, 22, 80, 443, the panel port and
+  39000-40000/tcp). The plan shows it as a reason and in the step details;
+  approval then needs `aapanel-host-changes` typed, in the command line and
+  the web UI alike (`bridge/components/risk.py`). The disclosure is in the
+  plan document, so the acceptance is bound to the plan's hash, and
+  preflight (`disclosure_mismatches`) refuses a plan whose disclosure is
+  missing, altered or not declared by the selected definition variant. On
+  ubuntu24, ufw stayed active; its rules were not compared before and after.
+- **Login:** done for this build on both families (see the lab
+  observations). Repeat it by hand after the first DSSA run with an entry
+  enabled; DSSA itself still records the password as unconfirmed.
+- **bt 8** (port 8083 with vendor firewall changes), and the 8083 conflict
+  that comes with it, needs its own approval and lab evidence.
+- **Service identity:** the listener's process name differs (`webserver`,
+  `BT-Panel`). DSSA checks the loopback page, not a process name or a
+  systemd unit (`systemctl is-active bt` reported inactive while the panel
+  listened).
