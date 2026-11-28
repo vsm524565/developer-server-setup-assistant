@@ -84,11 +84,12 @@ class PanelServer(ComponentServer):
         self.write("installers.json", {url: installer(FOLDER[panel], exit_code, PORT.get(panel))})
 
 
-    def install_definition(self, definition, manager="apt"):
+    def install_definition(self, definition, manager="apt", prelude=""):
         """apply_component for an in-memory definition (allow_draft)."""
         variant = next(v["variant_id"] for v in definition["variants"]
                        if v["platform"]["package_manager"] == manager)
         result = self.bash(f"""
+{prelude}
 begin_transaction {PLAN_A} {manager} '[]' || exit 90
 r="$(apply_component {PLAN_A} {manager} {shlex.quote(json.dumps(definition))} {variant} true)"; rc=$?
 end_transaction {PLAN_A} "[$r]" || exit 91
@@ -185,7 +186,8 @@ class InstallTests(PanelServer):
         self.assertEqual(result["outcome"], "installed")
         self.assertTrue((self.root / "www/server/panel").is_dir())
         self.assertNotIn("S3cretFromVendor", run.stderr + run.stdout)
-        self.assertIn("password: [hidden by DSSA]", run.stderr)
+        self.assertNotIn("username: admin", run.stderr, "installer output suppressed")
+        self.assertIn("Running the aaPanel installer with its output suppressed", run.stderr)
         self.assertIn("aapanel: installed", run.stderr, "the verify hook ran")
         self.assertEqual((self.state / "installer_args.txt").read_text().split(), ["-y"])
         journal = self.journal()

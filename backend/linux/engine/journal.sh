@@ -1034,7 +1034,14 @@ _tx_exec_vendor_installer() {
 
     mapfile -t envs < <(jq -r '(.env // {}) | to_entries[] | "\(.key)=\(.value)"' <<< "$step")
     mapfile -t args < <(jq -r '(.args // [])[]' <<< "$step")
-    _tx_run_vendor_script "$script" "$workdir" "$fqdn" "$password" "${envs[@]}" -- "${args[@]}"
+    if [[ "$component" == aapanel ]]; then
+        # aaPanel's installer prints the panel login (URL, user, password).
+        # Discard all of it; the access hook reports fixed diagnostics.
+        printf '%s\n' 'Running the aaPanel installer with its output suppressed (it prints the panel login).' >&2
+        _tx_run_vendor_script "$script" "$workdir" "$fqdn" "$password" "${envs[@]}" -- "${args[@]}" 2>/dev/null
+    else
+        _tx_run_vendor_script "$script" "$workdir" "$fqdn" "$password" "${envs[@]}" -- "${args[@]}"
+    fi
     rc=$?
     if (( rc != 0 )); then
         _tx_fail "The vendor installer exited with $rc."

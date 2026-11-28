@@ -50,6 +50,10 @@
           "args": [
             "-y"
           ]
+        },
+        {
+          "type": "hook",
+          "name": "aapanel_configure_access"
         }
       ],
       "verification": [
@@ -62,7 +66,8 @@
         "created_paths": []
       },
       "hooks": {
-        "verify": "verify_panel_aapanel"
+        "verify": "verify_panel_aapanel",
+        "setup": "aapanel_configure_access"
       },
       "requirements": {
         "fresh_server": true,
@@ -124,6 +129,10 @@
           "args": [
             "-y"
           ]
+        },
+        {
+          "type": "hook",
+          "name": "aapanel_configure_access"
         }
       ],
       "verification": [
@@ -136,7 +145,8 @@
         "created_paths": []
       },
       "hooks": {
-        "verify": "verify_panel_aapanel"
+        "verify": "verify_panel_aapanel",
+        "setup": "aapanel_configure_access"
       },
       "requirements": {
         "fresh_server": true,
