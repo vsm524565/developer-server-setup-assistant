@@ -104,6 +104,52 @@ def _add_known_host(known_hosts, line):
         os.chmod(known, 0o600)
 
 
+# DSSA's writes to one server's authorized_keys (enrolment appends and the
+# temporary-key removal) hold this lock, so a removal never replaces a newer
+# file with its stale staged copy (Codex review, 2026-11-27). Other writers
+# (the user, other tools) do not take it.
+LOCK_FILE = '"$HOME/.ssh/.dssa-authorized_keys.lock"'
+# Time budgets (Codex review, 2026-11-27). A removal that finds the lock busy
+# still has to run its read-only check and print a marker before the outer
+# subprocess timeout, or a busy lock would look like a lost reply. So:
+#   SSH_CONNECT_TIMEOUT + LOCK_WAIT + CHECK_MARGIN <= REMOVE_TIMEOUT
+# and the password session (appends) has the same headroom at 60 s.
+SSH_CONNECT_TIMEOUT = 10
+LOCK_WAIT = 20
+CHECK_MARGIN = 15
+REMOVE_TIMEOUT = 60
+PASSWORD_SESSION_TIMEOUT = 60
+
+
+def _append_command(line, unless_present=None):
+    """POSIX sh: append one line to ~/.ssh/authorized_keys under DSSA's lock.
+
+    line is a shell word (quoted by the caller). If the file does not end in
+    a newline, one is added first, so the new line never merges with the
+    user's last line; if that last byte cannot be read, nothing is written
+    and the command fails (exit 3). unless_present: skip when this exact
+    line is already there."""
+
+    f = '"$f"'
+    skip = f"grep -qxF {unless_present} {f} && exit 0" if unless_present else ":"
+    return "\n".join([
+        "umask 077",
+        "mkdir -p ~/.ssh || exit 3",
+        "(",
+        f"  flock -w {LOCK_WAIT} 9 || {{ echo 'could not lock authorized_keys' >&2; exit 3; }}",
+        "  f=~/.ssh/authorized_keys",
+        f"  touch {f} || exit 3",
+        f"  {skip}",
+        f"  if [ -s {f} ]; then",
+        # The x keeps $(...) from dropping a final newline; tail failing aborts.
+        f"    last=$(tail -c 1 {f} && echo x) || {{ echo 'could not read the end of authorized_keys' >&2; exit 3; }}",
+        f"    [ \"$last\" = \"$(printf '\\nx')\" ] || printf '\\n' >> {f} || exit 3",
+        "  fi",
+        f"  printf '%s\\n' {line} >> {f} || exit 3",
+        f") 9>>{LOCK_FILE}",
+    ])
+
+
 def _askpass_script(directory):
     script = Path(directory) / "askpass"
     script.write_text('#!/bin/sh\nprintf "%s\\n" "$DSSA_ASKPASS_SECRET"\n')
@@ -132,9 +178,9 @@ def enrol(target_id, host, port, user, password, fingerprint, keys, master_key, 
 
     _add_known_host(known_hosts, chosen[0]["line"])
     common = ["-F", "/dev/null", "-o", "StrictHostKeyChecking=yes", "-o", f"UserKnownHostsFile={known_hosts}",
-              "-o", "GlobalKnownHostsFile=/dev/null", "-o", "ConnectTimeout=10", "-p", str(port), "-l", user]
-    install = ("umask 077 && mkdir -p ~/.ssh && touch ~/.ssh/authorized_keys && "
-               f"(grep -qxF '{public}' ~/.ssh/authorized_keys || printf '%s\\n' '{public}' >> ~/.ssh/authorized_keys)")
+              "-o", "GlobalKnownHostsFile=/dev/null", "-o", f"ConnectTimeout={SSH_CONNECT_TIMEOUT}",
+              "-p", str(port), "-l", user]
+    install = _append_command(f"'{public}'", unless_present=f"'{public}'")
     with tempfile.TemporaryDirectory(prefix="dssa-enrol-") as private:
         os.chmod(private, 0o700)
         env = {"PATH": os.environ.get("PATH", "/usr/bin:/bin"), "HOME": os.environ.get("HOME", private),
@@ -144,7 +190,7 @@ def enrol(target_id, host, port, user, password, fingerprint, keys, master_key, 
                          "-o", "PreferredAuthentications=password,keyboard-interactive",
                          "-o", "NumberOfPasswordPrompts=1", "--", host, install],
                         env=env, stdin=subprocess.DEVNULL, capture_output=True, text=True,
-                        timeout=60, check=False)
+                        timeout=PASSWORD_SESSION_TIMEOUT, check=False)
         del env["DSSA_ASKPASS_SECRET"]
     password = None  # noqa: F841  (dropped; never stored)
     if result.returncode != 0:
@@ -185,7 +231,8 @@ def _save_inventory(path, data):
 
 def _ssh_common(known_hosts, port, user):
     return ["-F", "/dev/null", "-o", "StrictHostKeyChecking=yes", "-o", f"UserKnownHostsFile={known_hosts}",
-            "-o", "GlobalKnownHostsFile=/dev/null", "-o", "ConnectTimeout=10", "-p", str(port), "-l", user]
+            "-o", "GlobalKnownHostsFile=/dev/null", "-o", f"ConnectTimeout={SSH_CONNECT_TIMEOUT}",
+            "-p", str(port), "-l", user]
 
 
 def _with_password(runner, common, host, command, password):
@@ -198,7 +245,7 @@ def _with_password(runner, common, host, command, password):
                          "-o", "PreferredAuthentications=password,keyboard-interactive",
                          "-o", "NumberOfPasswordPrompts=1", "--", host, command],
                         env=env, stdin=subprocess.DEVNULL, capture_output=True, text=True,
-                        timeout=60, check=False)
+                        timeout=PASSWORD_SESSION_TIMEOUT, check=False)
         del env["DSSA_ASKPASS_SECRET"]
     return result
 
@@ -241,13 +288,8 @@ def temporary_access(target_id, host, port, user, password, fingerprint, keys, d
             'ip=${SSH_CLIENT%% *}; '
             'case "$ip" in ""|*[!0-9a-fA-F.:]*) echo "no client address" >&2; exit 3;; esac; '
             f'when=$(date -d @{expires} +%Y%m%d%H%M) || exit 3; '
-            'umask 077 && mkdir -p ~/.ssh && touch ~/.ssh/authorized_keys && '
-            # Round 12: a last line without a newline would merge with the new
-            # one, and removing the new line would then remove the user's key.
-            '{ [ ! -s ~/.ssh/authorized_keys ] || [ -z "$(tail -c 1 ~/.ssh/authorized_keys)" ] '
-            '|| echo >> ~/.ssh/authorized_keys; } && '
-            'printf \'%s\\n\' "expiry-time=\\"$when\\",from=\\"$ip\\",no-port-forwarding,'
-            f'no-agent-forwarding,no-X11-forwarding {public}" >> ~/.ssh/authorized_keys'
+            + _append_command('"expiry-time=\\"$when\\",from=\\"$ip\\",no-port-forwarding,'
+                              f'no-agent-forwarding,no-X11-forwarding {public}"')
         )
         result = _with_password(runner, _ssh_common(known, port, user), host, install, password)
         if result.returncode != 0:
@@ -279,8 +321,9 @@ UNKNOWN_MARK = "DSSA-KEY-UNKNOWN"
 
 
 def _remove_command(tag):
-    """POSIX sh (plus mktemp). The last line names the outcome (round 10);
-    REMOVED only follows a check that the line is absent (round 11).
+    """POSIX sh (plus mktemp, stat and flock). The last line names the
+    outcome (round 10); REMOVED only follows a check that the line is absent
+    (round 11).
 
     Round 12: authorized_keys is never written in place. Only a regular file
     owned by this user is rewritten, and only this way:
@@ -294,33 +337,56 @@ def _remove_command(tag):
     4. mv replaces authorized_keys with it in one rename (restorecon restores
        the SELinux label where there is one).
 
+    2026-11-27: steps 1-4 run only while DSSA's lock is held (the same lock
+    as every enrolment append), so a concurrent append or removal can never
+    be undone by this rename. Without the lock (flock missing, the lock file
+    cannot be made, or it stays busy), nothing is written and the check alone
+    reports PRESENT, REMOVED or UNKNOWN.
+
     Any failure leaves authorized_keys untouched and removes the staged file;
     the check that follows then reports PRESENT or UNKNOWN."""
 
     f, s = '"$f"', '"$s"'
-    return "\n".join([
-        f'f=~/.ssh/authorized_keys; t=" {tag}"; s=""',
-        f'if [ -f {f} ] && [ ! -L {f} ] && [ -O {f} ] && grep -q -F "$t" {f} 2>/dev/null; then',
-        f'  s=$(mktemp "$f.dssa.XXXXXX" 2>/dev/null) || s=""',
-        f'  m=$(stat -c %a {f} 2>/dev/null) || m=""',
-        f'  if [ -n {s} ] && [ -n "$m" ]; then',
-        f'    grep -v -F "$t" {f} > {s}; r=$?',
-        f'    want=$(grep -c -v -F "$t" {f}); have=$(wc -l < {s})',
-        f'    if [ "$r" -le 1 ] && [ "$want" -eq "$have" ] 2>/dev/null && ! grep -q -F "$t" {s} \\',
-        f'       && chmod "$m" {s}; then',
-        f'      mv -f {s} {f} && s="" && {{ command -v restorecon >/dev/null 2>&1 && restorecon {f} 2>/dev/null; true; }}',
+    rewrite = [
+        f'  if [ -f {f} ] && [ ! -L {f} ] && [ -O {f} ] && grep -q -F "$t" {f} 2>/dev/null; then',
+        f'    s=$(mktemp "$f.dssa.XXXXXX" 2>/dev/null) || s=""',
+        f'    m=$(stat -c %a {f} 2>/dev/null) || m=""',
+        f'    if [ -n {s} ] && [ -n "$m" ]; then',
+        f'      grep -v -F "$t" {f} > {s}; r=$?',
+        f'      want=$(grep -c -v -F "$t" {f}); have=$(wc -l < {s})',
+        f'      if [ "$r" -le 1 ] && [ "$want" -eq "$have" ] 2>/dev/null && ! grep -q -F "$t" {s} \\',
+        f'         && chmod "$m" {s}; then',
+        f'        mv -f {s} {f} && s="" && {{ command -v restorecon >/dev/null 2>&1 && restorecon {f} 2>/dev/null; true; }}',
+        "      fi",
         "    fi",
+        f'    [ -n {s} ] && rm -f {s}',
         "  fi",
-        f'  [ -n {s} ] && rm -f {s}',
+    ]
+    check = [
+        f'  grep -q -F "$t" {f} 2>/dev/null; r=$?',
+        f'  if [ "$r" -eq 0 ]; then echo "{PRESENT_MARK} {tag}"; exit 1; fi',
+        f'  if [ "$r" -eq 1 ]; then echo "{REMOVED_MARK} {tag}"; exit 0; fi',
+        f'  if [ ! -e {f} ] && [ ! -L {f} ]; then',
+        f'    if [ -d ~/.ssh ] && [ -r ~/.ssh ] && [ -x ~/.ssh ]; then echo "{REMOVED_MARK} {tag}"; exit 0; fi',
+        f'    if [ ! -e ~/.ssh ] && [ ! -L ~/.ssh ] && [ -x ~ ]; then echo "{REMOVED_MARK} {tag}"; exit 0; fi',
+        "  fi",
+        f'  echo "{UNKNOWN_MARK} {tag}"; exit 2',
+    ]
+    return "\n".join([
+        f'umask 077; f=~/.ssh/authorized_keys; t=" {tag}"; s=""; l={LOCK_FILE}',
+        # true (not the special built-in :) so a failed redirection does not end sh.
+        'if [ -d ~/.ssh ] && true >> "$l" 2>/dev/null; then',
+        "(",
+        f"  if flock -w {LOCK_WAIT} 9 2>/dev/null; then",
+        *["  " + line for line in rewrite],
+        "  fi",
+        *check,
+        ') 9>>"$l"',
+        "else",
+        "(",
+        *check,
+        ")",
         "fi",
-        f'grep -q -F "$t" {f} 2>/dev/null; r=$?',
-        f'if [ "$r" -eq 0 ]; then echo "{PRESENT_MARK} {tag}"; exit 1; fi',
-        f'if [ "$r" -eq 1 ]; then echo "{REMOVED_MARK} {tag}"; exit 0; fi',
-        f'if [ ! -e {f} ] && [ ! -L {f} ]; then',
-        f'  if [ -d ~/.ssh ] && [ -r ~/.ssh ] && [ -x ~/.ssh ]; then echo "{REMOVED_MARK} {tag}"; exit 0; fi',
-        f'  if [ ! -e ~/.ssh ] && [ ! -L ~/.ssh ] && [ -x ~ ]; then echo "{REMOVED_MARK} {tag}"; exit 0; fi',
-        "fi",
-        f'echo "{UNKNOWN_MARK} {tag}"; exit 2',
     ])
 
 
@@ -338,7 +404,7 @@ def end_temporary_access(directory, runner=subprocess.run):
     if not TAG_RE.fullmatch(tag):
         raise EnrolError("Invalid temporary access record.")
     try:
-        result = _with_key(runner, meta["entry"], directory, _remove_command(tag))
+        result = _with_key(runner, meta["entry"], directory, _remove_command(tag), timeout=REMOVE_TIMEOUT)
     except (OSError, subprocess.SubprocessError) as error:
         raise RemovalUnknown(f"no answer from the server: {error}") from error
     lines = (result.stdout or "").splitlines()

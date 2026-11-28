@@ -647,7 +647,10 @@ class TemporaryAccessTests(unittest.TestCase):
         env = dict(os.environ, HOME=str(self.home), SSH_CLIENT=self.client)
         if getattr(self, "fake_bin", None):
             env["PATH"] = f"{self.fake_bin}:{env['PATH']}"
-        return __import__("subprocess").run([self.shell, "-c", argv[-1]], env=env, capture_output=True, text=True)
+        env.update(getattr(self, "extra_env", {}))
+        # The outer deadline is honoured, as subprocess.run does for the real ssh.
+        return __import__("subprocess").run([self.shell, "-c", argv[-1]], env=env, capture_output=True, text=True,
+                                            timeout=kwargs.get("timeout"))
 
     def connect(self, folder="t/tmp1"):
         return enrol.temporary_access("tmp1", "203.0.113.5", 22, "deploy", "the-password", self.FP, self.KEYS,
@@ -805,7 +808,7 @@ class TemporaryAccessTests(unittest.TestCase):
     # --- round 12: an atomic replacement after a complete staged write -----
 
     def staged_files(self):
-        return sorted(p.name for p in (self.home / ".ssh").iterdir() if ".dssa" in p.name)
+        return sorted(p.name for p in (self.home / ".ssh").iterdir() if p.name.startswith("authorized_keys.dssa"))
 
     def failing(self, command, script="exit 1"):
         """Put a failing (or lying) command first on the server's PATH."""
@@ -848,6 +851,165 @@ class TemporaryAccessTests(unittest.TestCase):
                     self.assertEqual((text, self.keys_file.stat().st_ino), before, "untouched, same file")
                     self.assertEqual(self.staged_files(), [], "the staged copy is removed")
                     self.assertTrue((folder / "meta.json").exists())
+
+    # --- 2026-11-27: one lock for DSSA's writes to authorized_keys --------
+
+    def pause_first_mv(self):
+        """The first mv (a removal's rename, inside the lock) waits for a go
+        file; it signals when it is waiting. Later mv calls run at once."""
+
+        gate = self.base / "gate"
+        gate.mkdir(exist_ok=True)
+        self.extra_env = {"DSSA_TEST_GATE": str(gate)}
+        real_mv = __import__("shutil").which("mv")
+        self.failing("mv", f'if mkdir "$DSSA_TEST_GATE/first" 2>/dev/null; then\n'
+                           f'  touch "$DSSA_TEST_GATE/waiting"\n'
+                           f'  while [ ! -e "$DSSA_TEST_GATE/go" ]; do sleep 0.02; done\n'
+                           f'fi\nexec {real_mv} "$@"')
+        return gate
+
+    def wait_for(self, path):
+        deadline = time.time() + 10
+        while not path.exists() and time.time() < deadline:
+            time.sleep(0.02)
+        self.assertTrue(path.exists(), f"{path.name} never appeared")
+
+    def overlap(self, first, second):
+        """Run first until its rename is paused (lock held), then start
+        second. second must not finish while first holds the lock."""
+
+        gate = self.pause_first_mv()
+        results = {}
+        a = threading.Thread(target=lambda: results.__setitem__("first", first()))
+        a.start()
+        self.wait_for(gate / "waiting")
+        b = threading.Thread(target=lambda: results.__setitem__("second", second()))
+        b.start()
+        b.join(2)  # without the lock it finishes here, and the rename then undoes it
+        finished_early = not b.is_alive()
+        (gate / "go").touch()
+        a.join(15)
+        b.join(15)
+        self.assertFalse(finished_early, "the second write ran while the first held the lock")
+        return results
+
+    def test_an_append_waits_for_a_removal_and_is_kept(self):
+        for shell in self.each_shell():
+            self.shell = shell
+            first = self.connect()
+            results = self.overlap(lambda: enrol.end_temporary_access(self.base / "t/tmp1", runner=self.runner),
+                                   lambda: self.connect("t/tmp2"))
+            text = self.keys_file.read_text()
+            self.assertIs(results["first"], True)
+            self.assertNotIn(first["tag"], text)
+            self.assertIn(results["second"]["tag"], text, "the newer line survives the removal")
+            self.assertTrue(text.startswith("ssh-ed25519 AAAAexisting someone@laptop\n"))
+            self.assertEqual(self.staged_files(), [])
+            __import__("shutil").rmtree(self.base / "gate")
+
+    def test_overlapping_removals_never_restore_each_others_line(self):
+        for shell in self.each_shell():
+            self.shell = shell
+            one, two = self.connect(), self.connect("t/tmp2")
+            results = self.overlap(lambda: enrol.end_temporary_access(self.base / "t/tmp1", runner=self.runner),
+                                   lambda: enrol.end_temporary_access(self.base / "t/tmp2", runner=self.runner))
+            text = self.keys_file.read_text()
+            self.assertEqual((results["first"], results["second"]), (True, True))
+            self.assertNotIn(one["tag"], text)
+            self.assertNotIn(two["tag"], text, "not restored by the other removal's rename")
+            self.assertEqual(text, "ssh-ed25519 AAAAexisting someone@laptop\n")
+            __import__("shutil").rmtree(self.base / "gate")
+
+    def test_a_failed_final_byte_read_aborts_enrollment_untouched(self):
+        for shell in self.each_shell():
+            self.shell = shell
+            self.keys_file.write_text("ssh-ed25519 AAAAexisting someone@laptop")  # no final newline
+            before = (self.keys_file.read_bytes(), self.keys_file.stat().st_ino)
+            undo = self.failing("tail", "exit 1")
+            with self.assertRaisesRegex(enrol.EnrolError, "could not read the end of authorized_keys"):
+                self.connect()
+            undo()
+            self.assertEqual((self.keys_file.read_bytes(), self.keys_file.stat().st_ino), before, "untouched")
+            self.assertFalse((self.base / "t/tmp1").exists())
+
+    def test_a_saved_enrolment_append_has_the_same_guards(self):
+        line = "'ssh-ed25519 AAAAmaster dssa-master'"
+        command = enrol._append_command(line, unless_present=line)
+        env = dict(os.environ, HOME=str(self.home))
+        for shell in ("bash", "dash"):
+            with self.subTest(shell=shell):
+                self.keys_file.write_text("ssh-ed25519 AAAAexisting someone@laptop")
+                self.fake_bin = None
+                self.failing("tail", "exit 1")
+                failed = __import__("subprocess").run(
+                    [shell, "-c", command], capture_output=True, text=True,
+                    env=dict(env, PATH=f"{self.fake_bin}:{env['PATH']}"))
+                self.assertEqual(failed.returncode, 3)
+                self.assertEqual(self.keys_file.read_text(), "ssh-ed25519 AAAAexisting someone@laptop")
+                for _ in range(2):  # twice: the second run finds it and adds nothing
+                    done = __import__("subprocess").run([shell, "-c", command], env=env, capture_output=True)
+                    self.assertEqual(done.returncode, 0)
+                self.assertEqual(self.keys_file.read_text(),
+                                 "ssh-ed25519 AAAAexisting someone@laptop\nssh-ed25519 AAAAmaster dssa-master\n")
+                self.fake_bin = None
+
+    # --- 2026-11-27: a busy lock still answers before the outer deadline ----
+
+    def hold_the_lock(self):
+        """Hold DSSA's remote lock from the test, as another DSSA write would."""
+
+        import fcntl
+        handle = open(self.home / ".ssh/.dssa-authorized_keys.lock", "a")
+        fcntl.flock(handle, fcntl.LOCK_EX)
+        self.addCleanup(handle.close)
+        return handle
+
+    def test_the_budgets_leave_room_for_the_check(self):
+        self.assertLessEqual(enrol.SSH_CONNECT_TIMEOUT + enrol.LOCK_WAIT + enrol.CHECK_MARGIN, enrol.REMOVE_TIMEOUT)
+        self.assertLessEqual(enrol.SSH_CONNECT_TIMEOUT + enrol.LOCK_WAIT + enrol.CHECK_MARGIN,
+                             enrol.PASSWORD_SESSION_TIMEOUT)
+        self.connect()
+        self.calls.clear()
+        enrol.end_temporary_access(self.base / "t/tmp1", runner=self.runner)
+        argv, kwargs = self.calls[-1]
+        self.assertEqual(kwargs["timeout"], enrol.REMOVE_TIMEOUT)
+        self.assertIn(f"flock -w {enrol.LOCK_WAIT} 9", argv[-1])
+        self.assertIn(f"ConnectTimeout={enrol.SSH_CONNECT_TIMEOUT}", argv)
+
+    def test_a_busy_lock_returns_its_marker_within_the_deadline(self):
+        for shell in self.each_shell():
+            self.shell = "bash"
+            meta = self.connect()
+            before = (self.keys_file.read_bytes(), self.keys_file.stat().st_ino)
+            lock = self.hold_the_lock()
+            self.shell = shell
+            # The same budget, scaled down: lock wait 1 s inside a 5 s deadline.
+            with mock.patch.object(enrol, "LOCK_WAIT", 1), mock.patch.object(enrol, "REMOVE_TIMEOUT", 5):
+                started = time.monotonic()
+                outcome = enrol.end_temporary_access(self.base / "t/tmp1", runner=self.runner)
+                elapsed = time.monotonic() - started
+            self.assertIs(outcome, False, "the read-only check answered PRESENT, not a lost reply")
+            self.assertGreaterEqual(elapsed, 1, "it did wait for the lock")
+            self.assertLess(elapsed, 5, "and answered before the outer deadline")
+            self.assertEqual(self.calls[-1][1]["timeout"], 5)
+            self.assertEqual((self.keys_file.read_bytes(), self.keys_file.stat().st_ino), before, "unchanged")
+            self.assertEqual(self.staged_files(), [])
+            self.assertTrue((self.base / "t/tmp1/meta.json").exists(), "kept for the retry")
+            lock.close()  # the other write finished: the retry removes it
+            self.assertIs(enrol.end_temporary_access(self.base / "t/tmp1", runner=self.runner), True)
+            self.assertNotIn(meta["tag"], self.keys_file.read_text())
+
+    def test_a_deadline_shorter_than_the_lock_wait_is_still_unknown(self):
+        """A genuine timeout (here forced by a deadline shorter than the lock
+        wait) stays a RemovalUnknown, and nothing is written."""
+        self.connect()
+        before = (self.keys_file.read_bytes(), self.keys_file.stat().st_ino)
+        self.hold_the_lock()
+        with mock.patch.object(enrol, "LOCK_WAIT", 2), mock.patch.object(enrol, "REMOVE_TIMEOUT", 1):
+            with self.assertRaisesRegex(enrol.RemovalUnknown, "no answer from the server"):
+                enrol.end_temporary_access(self.base / "t/tmp1", runner=self.runner)
+        time.sleep(2.5)  # the killed shell's subshell finishes its wait without the lock
+        self.assertEqual((self.keys_file.read_bytes(), self.keys_file.stat().st_ino), before)
 
     def test_a_timeout_is_unknown(self):
         self.connect()
@@ -929,9 +1091,12 @@ class TemporaryServerTests(HttpBase):
         token = self.token(cookie)
         keys = [{"fingerprint": "SHA256:" + "A" * 43, "line": "203.0.113.5 ssh-ed25519 AAAA", "type": "ssh-ed25519"}]
         with mock.patch("bridge.webui.enrol.scan", return_value=keys):
-            _, body = self.request("POST", "/servers/scan", f"csrf={token}&name=tmp1&host=203.0.113.5&port=22&user=deploy"
-                                   + ("&save=1" if save else "") + "&lab=1", cookie)
-        pending = re.search(r'name="pending" value="([^"]+)"', body).group(1)
+            scanned, body = self.request("POST", "/servers/scan", f"csrf={token}&name=tmp1&host=203.0.113.5&port=22"
+                                         "&user=deploy" + ("&save=1" if save else "") + "&lab=1", cookie)
+        found = re.search(r'name="pending" value="([^"]+)"', body)
+        if found is None:  # refused at the scan (UI spec 5): nothing was enrolled
+            return scanned, body, mock.Mock(), mock.Mock()
+        pending = found.group(1)
         with mock.patch("bridge.webui.enrol.temporary_access", side_effect=self.fake_access) as temp, \
              mock.patch("bridge.webui.enrol.enrol", return_value={"target_id": "tmp1", "host": "203.0.113.5"}) as saved:
             response, _ = self.request("POST", "/servers/enrol",
@@ -992,8 +1157,10 @@ class TemporaryServerTests(HttpBase):
         make.assert_not_called()
         response, _ = self.request("POST", "/servers/tmp1/end",
                                    f"csrf={self.token(other)}&connection={self.app.temporary['tmp1']['tag']}", other)
-        self.assertEqual(response.status, 400, "even with the right connection tag")
+        self.assertEqual(response.status, 303, "even with the right connection tag: the stale answer")
+        self.assertIn("has already ended, so nothing was removed", self.request("GET", "/", cookie=other)[1])
         self.assertEqual(self.removed, [])
+        self.assertIn("tmp1", self.app.temporary)
 
     def test_planning_uses_its_own_inventory_known_hosts_and_key(self):
         cookie = self.login()
@@ -1411,7 +1578,7 @@ class TemporaryServerTests(HttpBase):
             # The name stays taken until the removal has finished.
             bob = self.login_as("bob", "another long password")
             response, _, _, _ = self.connect(bob)
-            self.assertEqual(response.status, 400)
+            self.assertEqual(response.status, 409)
             release.set()
             first.join(5)
         self.assertEqual(results, [True])
@@ -1450,7 +1617,7 @@ class TemporaryServerTests(HttpBase):
         alice = self.login()
         self.app.connecting.add("tmp1")
         response, _, temp, _ = self.connect(alice)
-        self.assertEqual(response.status, 400)
+        self.assertEqual(response.status, 409)
         temp.assert_not_called()
         self.app.connecting.discard("tmp1")
         response, _, temp, _ = self.connect(alice)
@@ -1546,18 +1713,20 @@ class TemporaryServerTests(HttpBase):
         self.replace()  # the name was reused by a newer connection
         response, body = self.request("POST", "/servers/tmp1/end", f"csrf={self.token(cookie)}&connection={old}",
                                       cookie)
-        self.assertEqual(response.status, 400)
-        self.assertIn("has already ended, so nothing was removed", body)
+        self.assertEqual(response.status, 303)
+        self.assertIn("has already ended, so nothing was removed", self.request("GET", "/", cookie=cookie)[1])
         response, body = self.request("POST", "/servers/tmp1/end", f"csrf={self.token(cookie)}", cookie)
-        self.assertIn("This page is out of date", body)
+        self.assertEqual(response.status, 303, "an old form without its tag: the same stale answer")
+        self.assertIn("has already ended, so nothing was removed", self.request("GET", "/", cookie=cookie)[1])
         self.assertEqual(self.removed, [])
         self.assertEqual(self.tag(), "dssa-temp-" + "f" * 16, "the newer connection is untouched")
 
     def test_saved_enrolment_takes_the_same_name_reservation(self):
         cookie = self.login()
         self.connect(cookie)  # tmp1 is connected for this setup
-        response, _, _, saved = self.connect(cookie, save=True)
-        self.assertEqual(response.status, 400)
+        response, body, _, saved = self.connect(cookie, save=True)
+        self.assertEqual(response.status, 409)
+        self.assertIn("You already have an active temporary connection named tmp1", body)
         saved.assert_not_called()
         self.app.temporary.clear()
         pending = {"name": "web9", "host": "203.0.113.9", "port": 22, "user": "deploy", "keys": [], "lab": True}
@@ -1722,7 +1891,7 @@ class TemporaryServerTests(HttpBase):
 
         for folder in (self.config.home / "temporary/tmp1", self.config.home / "temporary"):
             folder.chmod(0o500)
-            self.addCleanup(folder.chmod, 0o700)
+            self.addCleanup(lambda folder=folder: folder.exists() and folder.chmod(0o700))
 
     def repair(self):
         for folder in (self.config.home / "temporary", self.config.home / "temporary/tmp1"):
@@ -2139,6 +2308,294 @@ class TemporaryServerTests(HttpBase):
                 app.sweep_temporary(set())
                 self.assertEqual(app.cleanup_pending, {})
                 self.assertFalse((self.config.home / "temporary/tmp1").exists())
+
+    # --- pending-cleanup UI (docs/webui/pending-cleanup-ui-spec.md) --------
+
+    BANNER = re.compile(r'<p class="notice error" role="alert" id="name-error">(.*?)</p>')
+
+    def pending_for_alice(self):
+        """alice's tmp1 in cleanup_pending after a lost reply."""
+        cookie = self.login()
+        self.connect(cookie)
+        tag = self.tag()
+        with mock.patch("bridge.webui.enrol.end_temporary_access", side_effect=self.lost):
+            self.app.end_temporary("alice", "tmp1", "ended by the user", tag)
+        self.assertIn("tmp1", self.app.cleanup_pending)
+        return cookie, tag
+
+    def bob(self):
+        return self.login_as("bob", "another long password")
+
+    def home(self, cookie):
+        return self.request("GET", "/", cookie=cookie)[1]
+
+    def scan(self, cookie, name="tmp1"):
+        with mock.patch("bridge.webui.enrol.scan", return_value=[]) as scanned:
+            response, body = self.request("POST", "/servers/scan", f"csrf={self.token(cookie)}&name={name}"
+                                          "&host=203.0.113.5&port=2222&user=deploy&lab=1", cookie)
+        return response, body, scanned
+
+    def enrol_after_collision(self, cookie, collide):
+        """Pass the scan while the name is free, then collide before enrolling."""
+        keys = [{"fingerprint": "SHA256:" + "A" * 43, "line": "203.0.113.5 ssh-ed25519 AAAA", "type": "ssh-ed25519"}]
+        with mock.patch.object(App, "check_name_availability", return_value=None), \
+             mock.patch("bridge.webui.enrol.scan", return_value=keys):
+            _, body = self.request("POST", "/servers/scan", f"csrf={self.token(cookie)}&name=tmp1"
+                                   "&host=203.0.113.5&port=22&user=deploy", cookie)
+        pending = re.search(r'name="pending" value="([^"]+)"', body).group(1)
+        collide()
+        with mock.patch("bridge.webui.enrol.temporary_access") as temp:
+            response, body = self.request("POST", "/servers/enrol", f"csrf={self.token(cookie)}&pending={pending}"
+                                          f"&fingerprint=SHA256%3A{'A' * 43}&password=pw", cookie)
+        temp.assert_not_called()
+        return response, body
+
+    def retry(self, cookie, tag, target="tmp1"):
+        response, _ = self.request("POST", f"/servers/{target}/cleanup/retry",
+                                   f"csrf={self.token(cookie)}&connection={tag}", cookie)
+        self.assertEqual((response.status, response.getheader("Location")), (303, "/"))
+        return self.home(cookie)
+
+    GENERIC_REFUSAL = "That pending cleanup is no longer available for this connection."
+
+    def test_ac1_owner_and_non_owner_visibility_and_collision_parity(self):
+        alice, tag = self.pending_for_alice()
+        body = self.home(alice)
+        self.assertIn('<h2 id="pending-cleanup-heading">Pending access cleanup</h2>', body)
+        self.assertIn('<span class="chip warn">Cleanup pending</span>', body)
+        self.assertIn(f'value="{tag}"', body)
+        response, body, scanned = self.scan(alice)
+        self.assertEqual(response.status, 409)
+        self.assertIn("tmp1 is still reserved while DSSA finishes cleaning up your earlier temporary connection",
+                      body)
+        self.assertIn('href="/#pending-cleanup-heading"', body)
+        scanned.assert_not_called()
+        bob = self.bob()
+        self.assertNotIn("tmp1", self.home(bob))
+        self.assertNotIn("Pending access cleanup", self.home(bob))
+        response, body, _ = self.scan(bob)
+        generic = (response.status, self.BANNER.search(body).group(1))
+        self.assertEqual(generic, (409, "The server name tmp1 is not available. Choose a different server name, "
+                                        "or try again later."))
+        with mock.patch.object(App, "targets", return_value=[{"target_id": "web1"}]):
+            response, body, _ = self.scan(bob, "web1")  # a saved server: the same answer
+        self.assertEqual((response.status, self.BANNER.search(body).group(1)), (409, generic[1].replace("tmp1", "web1")))
+        response, body = self.enrol_after_collision(bob, lambda: None)
+        self.assertEqual((response.status, self.BANNER.search(body).group(1)), generic)
+        response, body = self.enrol_after_collision(alice, lambda: None)
+        self.assertEqual(response.status, 409)
+        self.assertIn("your earlier temporary connection", body)
+        before = list(self.removed)
+        self.assertIn(self.GENERIC_REFUSAL, self.retry(bob, tag))
+        self.assertEqual(self.removed, before, "no SSH for a foreign retry")
+        self.assertIn("tmp1", self.app.cleanup_pending)
+
+    def unknown_owner(self):
+        self.connect(self.login())
+        self.meta_file().write_text("[]")
+        self.restart()
+        self.assertIsNone(self.app.cleanup_pending["tmp1"]["owner"])
+
+    def test_ac2_an_unknown_owner_entry_is_shown_to_nobody(self):
+        self.unknown_owner()
+        answers = set()
+        for cookie in (self.login(), self.bob()):
+            self.assertNotIn("Pending access cleanup", self.home(cookie))
+            response, body, _ = self.scan(cookie)
+            answers.add((response.status, self.BANNER.search(body).group(1)))
+            self.assertIn(self.GENERIC_REFUSAL, self.retry(cookie, "dssa-temp-" + "0" * 16))
+        self.assertEqual(answers, {(409, "The server name tmp1 is not available. Choose a different server name, "
+                                         "or try again later.")})
+
+    def test_ac3_a_stale_tag_is_refused_like_any_other(self):
+        alice, tag = self.pending_for_alice()
+        before = list(self.removed)
+        self.assertIn(self.GENERIC_REFUSAL, self.retry(alice, "dssa-temp-" + "e" * 16))
+        newer = dict(self.app.cleanup_pending["tmp1"], tag="dssa-temp-" + "c" * 16)
+        self.app.cleanup_pending["tmp1"] = newer  # a newer pending connection reused the name
+        body = self.retry(alice, tag)
+        self.assertIn(self.GENERIC_REFUSAL, body)
+        self.assertNotIn("tmp1", body.split("</h1>", 1)[1].split("</p>", 1)[0], "the refusal names nothing")
+        self.assertIs(self.app.cleanup_pending["tmp1"], newer)
+        self.assertNotIn("ending", newer)
+        self.app.cleanup_pending.clear()
+        self.assertIn(self.GENERIC_REFUSAL, self.retry(alice, tag), "after cleanup finished")
+        self.assertEqual(self.removed, before, "no SSH call")
+
+    def test_ac4_a_manual_retry_during_a_sweep_is_in_progress(self):
+        alice, tag = self.pending_for_alice()
+        inside, release = threading.Event(), threading.Event()
+
+        def slow(folder, runner=None):
+            inside.set()
+            release.wait(5)
+            return self.fake_end(folder, runner)
+        with mock.patch("bridge.webui.enrol.end_temporary_access", side_effect=slow):
+            sweep = threading.Thread(target=self.app.resume_cleanup)
+            sweep.start()
+            self.assertTrue(inside.wait(5))
+            body = self.retry(alice, tag)
+            self.assertIn("Cleanup for tmp1 is already running.", body)
+            body = self.home(alice)
+            self.assertIn('<span class="chip warn">Removing…</span>', body)
+            self.assertIn('aria-label="Retry cleanup for tmp1" disabled', body)
+            release.set()
+            sweep.join(5)
+        self.assertEqual(self.removed, ["tmp1", "tmp1"], "the lost one and the sweep: no duplicate")
+        self.assertEqual(self.app.cleanup_pending, {})
+
+    def test_ac4_a_sweep_claiming_during_the_unlocked_check_wins_alone(self):
+        alice, tag = self.pending_for_alice()
+        real = App.intent_allows_retry
+
+        def sweeper_claims_meanwhile(app, meta):
+            ok = real(app, meta)
+            meta["ending"] = True  # the sweeper's claim lands between the two locked steps
+            return ok
+        before = list(self.removed)
+        with mock.patch.object(App, "intent_allows_retry", autospec=True, side_effect=sweeper_claims_meanwhile):
+            self.assertEqual(self.app.retry_cleanup("alice", "tmp1", tag), ("in_progress", None))
+        self.assertEqual(self.removed, before)
+
+    def test_ac5_an_expired_key_with_retirement_pending_keeps_the_name(self):
+        alice = self.login()
+        self.connect(alice)
+        tag = self.tag()
+        self.stick()
+        with mock.patch("bridge.webui.enrol.end_temporary_access", return_value=True), \
+             mock.patch.object(App, "mark_ended", return_value=OSError("read-only")):
+            self.app.end_temporary("alice", "tmp1", "signed out", tag)
+        self.app.cleanup_pending["tmp1"]["expires"] = int(time.time()) - 60
+        body = self.home(alice)
+        self.assertIn('<span class="chip warn">Key expired · retiring</span>', body)
+        self.assertIn("no longer logs in, but local retirement is still pending. Name stays reserved", body)
+        self.assertIn("(expired)", body)
+        with self.assertRaisesRegex(ValueError, "still being removed"):
+            self.app.add_temporary("alice", {"name": "tmp1"}, "pw", "SHA256:x")
+        self.repair()
+        before = list(self.removed)
+        body = self.retry(alice, tag)
+        self.assertEqual(self.removed, before, "local retirement only: no SSH")
+        self.assertIn("Cleanup finished for tmp1: the temporary key had expired and local retirement completed.",
+                      body)
+        self.assertEqual(self.app.cleanup_pending, {})
+
+    def test_ac6_unreadable_state_or_intent_needs_repair(self):
+        tag = self.interrupted_removal()
+        intent = self.config.home / "temporary-cleanup" / tag
+        content = intent.read_bytes()
+        self.meta_file().chmod(0o000)
+        self.addCleanup(lambda: self.meta_file().exists() and self.meta_file().chmod(0o600))
+        self.restart()
+        alice = self.login()
+        body = self.home(alice)
+        self.assertIn('<span class="chip bad">Needs host repair</span>', body)
+        self.assertNotIn("Retry cleanup for tmp1", body, "no retry button")
+        before = list(self.removed)
+        body = self.retry(alice, tag)
+        self.assertIn("Cleanup for tmp1 cannot retry because its state or cleanup intent", body)
+        self.assertIn('role="alert"', body)
+        self.assertEqual((self.removed, intent.read_bytes()), (before, content), "no SSH; intent untouched")
+        self.meta_file().chmod(0o600)  # now the intent itself is unreadable
+        intent.chmod(0o000)
+        self.addCleanup(lambda: intent.exists() and intent.chmod(0o600))
+        self.restart()
+        alice = self.login()
+        self.assertIn("Needs host repair", self.home(alice))
+        self.assertIn("cannot retry because its state or cleanup intent", self.retry(alice, tag))
+        self.assertEqual(self.removed, before)
+        intent.chmod(0o600)
+        self.assertEqual(intent.read_bytes(), content)
+
+    def test_ac7_no_js_markup_and_single_use_flash(self):
+        alice, tag = self.pending_for_alice()
+        response, body, _ = self.scan(alice)
+        self.assertIn('aria-invalid="true" aria-describedby="name-error"', body)
+        self.assertLess(body.index('id="name-error"'), body.index('<form method="post" action="/servers/scan"'))
+        for kept in ('value="203.0.113.5"', 'value="2222"', 'value="deploy"', 'name="lab" value="1" checked'):
+            self.assertIn(kept, body)
+        self.assertNotIn('type="password"', body)
+        body = self.home(alice)
+        self.assertIn('<caption class="visually-hidden">', body)
+        self.assertEqual(body.count('<th scope="col">'), len(re.findall(r"<th[ >]", body)), "every header is a column header")
+        self.assertIn('aria-label="Retry cleanup for tmp1"', body)
+        with mock.patch("bridge.webui.enrol.end_temporary_access", side_effect=self.lost):
+            body = self.retry(alice, tag)
+        self.assertIn('<h1>Workspace</h1><p class="notice" role="status" id="flash">Cleanup for tmp1 is still '
+                      'pending', body, "the banner comes first after the heading")
+        self.assertNotIn('id="flash"', self.home(alice), "shown once")
+        response, _ = self.request("POST", "/servers/tmp1/cleanup/retry",
+                                   f"csrf={self.token(alice)}&connection={tag}", alice)
+        other = self.login()  # another session of the same user does not get it
+        self.assertNotIn('id="flash"', self.home(other))
+        self.assertIn('id="flash"', self.home(alice))
+
+    # --- Round 2 banner mappings -------------------------------------------
+
+    NO_PROMISE = "A folder from the earlier connection is still on the web UI host, so a new connection with this " \
+                 "name may fail until that folder is cleared."
+
+    def test_a_release_with_a_leftover_folder_promises_no_enrolment(self):
+        cookie = self.login()
+        self.connect(cookie)
+        self.stick()  # the key goes, but its folder can be neither deleted nor moved
+        self.request("POST", "/servers/tmp1/end", f"csrf={self.token(cookie)}&connection={self.tag()}", cookie)
+        body = self.home(cookie)
+        self.assertIn("Temporary access to tmp1 was removed and the name tmp1 was released. " + self.NO_PROMISE, body)
+        self.assertNotIn("is now available again", body)
+        self.assertEqual((self.app.temporary, self.app.cleanup_pending), ({}, {}), "the reservation is released")
+        self.assertTrue((self.config.home / "temporary/tmp1").exists(), "the folder is still there")
+        self.assertIsNone(self.app.check_name_availability("alice", "tmp1"))
+
+    def test_a_retry_that_releases_with_a_leftover_folder_promises_no_enrolment(self):
+        alice, tag = self.pending_for_alice()
+        self.stick()
+        body = self.retry(alice, tag)
+        self.assertIn("Cleanup finished for tmp1: temporary access was removed and the name was released. "
+                      + self.NO_PROMISE, body)
+        self.assertNotIn("is now available again", body)
+        self.assertEqual(self.app.cleanup_pending, {})
+        self.repair()
+        response, _, temp, _ = self.connect(alice)  # once the folder can go, the name connects again
+        self.assertEqual(response.getheader("Location"), "/servers/tmp1/apps")
+
+    def test_a_retry_with_the_key_confirmed_present_is_not_called_unknown(self):
+        alice, tag = self.pending_for_alice()
+        self.end_result = False  # the server answers: the line is still there
+        body = self.retry(alice, tag)
+        self.assertIn("The server reports that the temporary key for tmp1 is still installed, so cleanup is still "
+                      "pending and the name stays reserved.", body)
+        banner = re.search(r'<p class="notice" role="status" id="flash">(.*?)</p>', body).group(1)
+        self.assertNotIn("not confirmed", banner)
+        self.assertIn("tmp1", self.app.cleanup_pending, "still reserved")
+        self.assertEqual(self.app.cleanup_intents(), {tag})
+        self.assertEqual(self.scan(alice)[0].status, 409)
+        with mock.patch("bridge.webui.enrol.end_temporary_access", side_effect=self.lost):
+            body = self.retry(alice, tag)  # no answer this time
+        self.assertIn("Cleanup for tmp1 is still pending (remote removal was not confirmed).", body)
+        self.assertIn("tmp1", self.app.cleanup_pending, "still reserved")
+
+    def test_end_access_reports_its_settled_outcome(self):
+        cookie = self.login()
+        self.connect(cookie)
+        end = lambda: self.request("POST", "/servers/tmp1/end",
+                                   f"csrf={self.token(cookie)}&connection={self.tag()}", cookie)
+        with mock.patch("bridge.webui.enrol.end_temporary_access", side_effect=self.lost):
+            end()
+        self.assertIn("is no longer active, but remote removal was not confirmed", self.home(cookie))
+        self.app.cleanup_pending.clear()
+        self.connect(cookie)
+        self.app.actions["tmp1"] = 1
+        end()
+        self.assertIn("could not be ended yet because a run or another cleanup is in progress", self.home(cookie))
+        self.app.actions.clear()
+        self.end_result = False
+        end()
+        self.assertIn("could not be removed and remains active until", self.home(cookie))
+        self.end_result = True
+        end()
+        self.assertIn("Temporary access to tmp1 was removed. The name tmp1 is now available again.",
+                      self.home(cookie))
 
     def test_an_approval_used_earlier_is_refused_unchanged(self):
         self.marker_dir().mkdir(parents=True)

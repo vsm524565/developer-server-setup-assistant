@@ -43,12 +43,18 @@ from bridge.components.loader import load_component_definitions
 from bridge.components.risk import risky_steps
 from bridge.webui import enrol as enrolment
 from bridge.webui.auth import AuthError, Sessions, Users
+from bridge.webui import pending_cleanup_view as cleanup_view
 from bridge.webui.jobs import Job, Jobs, JobStartError
 
 COOKIE = "dssa_session"
 PLAN_ID_RE = re.compile(r"^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$")
 JOB_ID_RE = re.compile(r"^[0-9a-f]{16}$")
 TARGET_RE = re.compile(r"^[a-z0-9][a-z0-9_-]{0,63}$")
+
+
+class NameTaken(ValueError):
+    """reserve_name refused a name that is in use (the message is for logs
+    and tests; the web UI shows check_name_availability's response)."""
 COMPONENT_RE = re.compile(r"^[a-z][a-z0-9_-]{0,63}$")
 OPERATIONS = ("install", "update", "remove", "adopt")
 MAX_SELECTED = 25  # applications in one plan from the catalog (decision A)
@@ -294,16 +300,16 @@ class App:
             raise ValueError("Invalid server name (lower case letters, digits, _ and -).")
         with self.lock:
             if name in self.cleanup_pending:
-                raise ValueError(f"Access of an earlier connection to {name} is still being removed; "
-                                 "try again in a few minutes.")
+                raise NameTaken(f"Access of an earlier connection to {name} is still being removed; "
+                                "try again in a few minutes.")
             if name in self.temporary or name in self.connecting:
-                raise ValueError(f"A server named {name} already exists.")
+                raise NameTaken(f"A server named {name} already exists.")
             self.connecting.add(name)
         try:
             # Checked while reserved: a saved enrolment of this name holds the
             # same reservation, so nobody can add it between here and the end.
             if any(t["target_id"] == name for t in self.targets()):
-                raise ValueError(f"A server named {name} already exists.")
+                raise NameTaken(f"A server named {name} already exists.")
             yield name
         finally:
             with self.lock:
@@ -597,20 +603,74 @@ class App:
         caller backs off while the first is removing. An action in progress
         or a running job keeps its connection until it ends."""
 
+        claim, meta = self._claim_active(target, connection)
+        if claim == "stale":
+            return True
+        if claim == "busy":
+            return False
+        return self._remove_connection(user, target, meta, reason, self.temporary)
+
+    def _claim_active(self, target, connection, owner=None):
+        """Mark an active connection "ending" for its removal. Returns
+        ("claimed", meta), ("stale", None) or ("busy", None)."""
+
         with self.lock:
             meta = self.temporary.get(target)
-            if meta is None or meta.get("tag") != connection:
-                return True
+            if meta is None or meta.get("tag") != connection or (owner is not None and meta.get("owner") != owner):
+                return "stale", None
             if meta.get("ending"):
-                return False  # another removal is in progress
+                return "busy", None  # another removal is in progress
             if self.actions.get(target) or self.running_on(target):
-                return False
+                return "busy", None
             # From here no action may start on it (still_bound refuses), and no
             # new connection can take the name while it is still listed.
             meta["ending"] = True
-        return self._remove_connection(user, target, meta, reason, self.temporary)
+            return "claimed", meta
+
+    def end_temporary_result(self, user, target, reason, connection):
+        """End access for the web UI's End button: like end_temporary, but
+        only for the owner, and returns the settled outcome as a result code
+        (pending-cleanup UI spec, section 7.1) plus the key's expiry."""
+
+        if not TARGET_RE.fullmatch(target or "") or not connection:
+            return "stale", None
+        claim, meta = self._claim_active(target, connection, owner=user)
+        if claim != "claimed":
+            return claim, None
+        result = self._removal(user, target, meta, reason, self.temporary)
+        if result["outcome"] == "done":
+            code = self._done_code(result)
+        elif result["outcome"] == "pending":
+            code = "pending_retire" if result["retire_only"] else "pending_unknown"
+        else:
+            code = "refused_active"
+        return code, meta.get("expires")
+
+    @staticmethod
+    def _done_code(result):
+        """The banner for a released name (UI spec, Round 2): when the earlier
+        connection's folder is still in the name's place, say the name was
+        released without promising that a new connection will work."""
+
+        if result["audit_error"]:
+            return "done_audit_failed"
+        code = "expired" if result["expired_key"] else "removed"
+        return code + "_leftover" if result["leftover"] else code
 
     def _remove_connection(self, user, target, meta, reason, table, resumed=False):
+        """The removal for existing callers: True when the connection is gone.
+        An audit failure is raised (as OSError) after the state is settled."""
+
+        result = self._removal(user, target, meta, reason, table, resumed)
+        error = result["audit_error"]
+        if error is not None:
+            if result["removed"] or result["expired"]:
+                raise OSError(f"Access to {target} was removed, but the audit log could not be "
+                              f"written: {error}") from error
+            raise error
+        return result["removed"] or result["expired"]
+
+    def _removal(self, user, target, meta, reason, table, resumed=False):
         """The removal itself, for a connection marked "ending" in table
         (self.temporary, or self.cleanup_pending after a restart).
 
@@ -621,11 +681,13 @@ class App:
         idempotent: it removes the line if it is still there)."""
 
         connection = meta["tag"]
-        removed = expired = False
+        removed = expired = retired_only = present = leftover = False
+        audit_error = None
         outcome = None  # "done", "pending" or "refused"; None: DSSA stopped part-way
         try:
             unknown, detail = False, None
             if resumed and (meta.get("retire_only") or connection in self.ended_connections()):
+                retired_only = True
                 # Recorded as removed (or expired) before: only its retirement
                 # is left. Its key no longer logs in, so do not ask the server.
                 # Round 11: retire_only is kept in the pending state and its
@@ -639,6 +701,7 @@ class App:
             else:
                 try:
                     removed = enrolment.end_temporary_access(self.temp_dir(target))
+                    present = removed is False  # the server confirmed the line is still there
                 except enrolment.RemovalUnknown as error:
                     # Round 10: asked, but no answer (a lost reply, a timeout, a
                     # refused login). The key may be gone: never active again.
@@ -664,7 +727,8 @@ class App:
                 # Round 10: unrecorded retirement with the original folder still
                 # there: keep the intent, so a restart neither loads it as active
                 # nor frees its name; the sweep retries the retirement.
-                stuck = failed is not None and os.path.lexists(self.temp_dir(target))
+                leftover = os.path.lexists(self.temp_dir(target))  # checked before the name is released
+                stuck = failed is not None and leftover
                 outcome = "pending" if stuck else "done"
                 if stuck:
                     # Round 11: confirmed, so the retry only retires it locally.
@@ -682,17 +746,19 @@ class App:
             try:
                 self.audit(user, what, target=target, reason=reason, connection=connection, **extra)
             except OSError as error:
-                if removed or expired:
-                    raise OSError(f"Access to {target} was removed, but the audit log could not be "
-                                  f"written: {error}") from error
-                raise
+                audit_error = error  # reported by the caller, after settling
         finally:
             # Round 10: the intent and the tables are settled under one lock,
             # before "ending" is cleared, so no retry of this tag can start
             # (and write its own intent) until they agree.
             with self.lock:
                 self._settle(target, meta, table, outcome, resumed)
-        return removed or expired
+        past = meta.get("expires") is not None and time.time() >= meta["expires"]
+        return {"outcome": outcome, "removed": removed, "expired": expired, "unknown": unknown,
+                "present": present, "leftover": outcome == "done" and leftover,
+                "retire_only": bool(meta.get("retire_only")), "audit_error": audit_error,
+                # The key's own end, for the banners: expired now, or retired after its expiry.
+                "expired_key": expired or (retired_only and past)}
 
     def _settle(self, target, meta, table, outcome, resumed):
         """Called with self.lock held. Round 6: never leaves "ending" set."""
@@ -777,24 +843,132 @@ class App:
 
     def resume_cleanup(self):
         """Retry the removals a restart interrupted (round 9). Each stays
-        pending, its name reserved, until its key is removed or has expired."""
+        pending, its name reserved, until its key is removed or has expired.
+        The claim is shared with the manual retry (UI spec, section 6.1)."""
 
-        for target, meta in list(self.cleanup_pending.items()):
-            if meta.get("unreadable"):
-                meta = self.reread_pending(target, meta)
-                if meta is None:
-                    continue  # still unreadable: the name stays reserved
-            if not self.intent_allows_retry(meta):
-                continue  # round 12: its intent cannot be read; never overwritten, no SSH
-            with self.lock:
-                if self.cleanup_pending.get(target) is not meta or meta.get("ending"):
-                    continue
-                meta["ending"] = True
-            try:
-                self._remove_connection(meta["owner"], target, meta, "cleanup resumed after a restart",
-                                        self.cleanup_pending, resumed=True)
-            except OSError:
-                pass  # its audit line failed; the state is settled, the sweep goes on
+        for target in list(self.cleanup_pending):
+            claim, meta = self._claim_pending_cleanup(target)
+            if claim == "claimed":
+                self._removal(meta["owner"], target, meta, "cleanup resumed after a restart",
+                              self.cleanup_pending, resumed=True)
+
+    def _claim_pending_cleanup(self, target, owner=None, connection=None):
+        """One claim for the sweeper and the manual retry (UI spec, 6.1).
+
+        Returns ("claimed", meta) with meta marked "ending", or one of
+        ("refused" | "in_progress" | "needs_repair", None). A manual caller
+        (owner given) is refused for an absent entry, another or unknown
+        owner, or another connection tag, and identity is checked again after
+        every unlocked step, before anything owner-specific is returned."""
+
+        manual = owner is not None
+
+        def mine(meta):
+            return not manual or (meta.get("owner") == owner and meta.get("tag") == connection)
+
+        with self.lock:
+            meta = self.cleanup_pending.get(target)
+            if meta is None or not mine(meta):
+                return ("refused", None) if manual else ("skipped", None)
+            if meta.get("ending"):
+                return "in_progress", None
+        repair = False
+        if meta.get("unreadable"):
+            fresh = self.reread_pending(target, meta)
+            repair, meta = fresh is None, fresh or meta
+        if not repair and not self.intent_allows_retry(meta):
+            repair = True  # its intent cannot be read: never overwritten, no SSH
+        with self.lock:
+            current = self.cleanup_pending.get(target)
+            if current is not meta or not mine(current):
+                return ("refused", None) if manual else ("skipped", None)
+            if repair:
+                return "needs_repair", None
+            if current.get("ending"):
+                return "in_progress", None
+            current["ending"] = True
+            return "claimed", current
+
+    def retry_cleanup(self, user, target, connection):
+        """The owner's Retry cleanup button (UI spec, section 7.2): returns a
+        result code and the key's expiry."""
+
+        if not TARGET_RE.fullmatch(target or "") or not connection:
+            return "refused", None
+        claim, meta = self._claim_pending_cleanup(target, owner=user, connection=connection)
+        if claim != "claimed":
+            return claim, None
+        result = self._removal(user, target, meta, "cleanup retried by the user", self.cleanup_pending,
+                               resumed=True)
+        if result["outcome"] == "done":
+            code = self._done_code(result)
+        elif result["outcome"] == "pending" and result["retire_only"]:
+            code = "pending_retire"
+        elif result["present"]:
+            code = "pending_present"  # confirmed still installed: still pending, name still reserved
+        else:
+            code = "pending_unknown"  # no answer, or the server was not asked
+        return code, meta.get("expires")
+
+    def intent_state(self, tag):
+        """Read only: "none", "ok", "removed" or "unreadable" (UI spec 4.2)."""
+
+        if not enrolment.TAG_RE.fullmatch(tag or ""):
+            return "unreadable"
+        try:
+            os.lstat(self.cleanup_root() / tag)
+        except FileNotFoundError:
+            return "none"
+        except OSError:
+            return "unreadable"
+        record = self.read_cleanup(tag)
+        if record is None:
+            return "unreadable"
+        return "removed" if record.get("removed") else "ok"
+
+    def pending_state(self, meta, now=None):
+        """The pending-cleanup sub-state shown to its owner (UI spec 4.2)."""
+
+        now = time.time() if now is None else now
+        if meta.get("ending"):
+            return "removing"
+        if meta.get("unreadable") or self.intent_state(meta.get("tag")) == "unreadable":
+            return "needs_repair"
+        if meta.get("expires") is not None and now >= meta["expires"]:
+            return "expired_retiring"
+        if meta.get("retire_only") or self.intent_state(meta.get("tag")) == "removed":
+            return "retiring"
+        return "pending"
+
+    def pending_cleanup_of(self, user):
+        """This user's pending cleanups, as read-only view records. Entries
+        of other users and of an unknown owner are never included."""
+
+        with self.lock:
+            mine = [(t, m) for t, m in self.cleanup_pending.items() if user is not None and m.get("owner") == user]
+        return [{"target_id": t, "host": m.get("host"), "tag": m.get("tag"), "expires": m.get("expires"),
+                 "state": self.pending_state(m)} for t, m in sorted(mine)]
+
+    def check_name_availability(self, user, name):
+        """Read only, for Add server (UI spec, section 5). None when the name
+        looks free; otherwise (kind, expires): "owner_pending", "owner_repair"
+        and "owner_active" only for the user's own entry, and "generic" for
+        every other collision, whatever it is. reserve_name stays the lock."""
+
+        with self.lock:
+            pending = self.cleanup_pending.get(name)
+            active = self.temporary.get(name)
+            enrolling = name in self.connecting
+        if pending is not None:
+            if user is not None and pending.get("owner") == user:
+                kind = "owner_repair" if self.pending_state(pending) == "needs_repair" else "owner_pending"
+                return kind, pending.get("expires")
+            return "generic", None
+        if active is not None:
+            return ("owner_active", None) if active.get("owner") == user else ("generic", None)
+        if enrolling or any(t["target_id"] == name for t in self.targets()):
+            return "generic", None
+        return None
 
     def intent_allows_retry(self, meta):
         """Round 12: reread the intent right before a retry. An intent that
@@ -1439,13 +1613,13 @@ class Handler(BaseHTTPRequestHandler):
             return self.redirect("/login")
         try:
             if path == "/":
-                return self.workspace(session)
+                return self.workspace(session, token)
             if path == "/batch":
                 return self.home(session)
             if path == "/servers":
                 return self.saved_servers(session)
             if path == "/servers/add":
-                return self.send_html(page("Add a server", ADD_FORM.format(csrf=csrf(session)), session))
+                return self.add_page(session)
             if path.startswith("/servers/"):
                 parts = path.split("/")
                 if len(parts) == 4 and parts[3] == "apps":
@@ -1476,8 +1650,32 @@ class Handler(BaseHTTPRequestHandler):
         self._headers(HTTPStatus.OK, files[name])
         self.wfile.write((STATIC / name).read_bytes())
 
-    def workspace(self, session):
-        body = ('<p class="hint">Resume with a saved server or connect a new one.</p>'
+    def add_page(self, session, values=None, error=None, status=HTTPStatus.OK):
+        """Add server; after a refused name (409) or an invalid one (400) the
+        form comes back with its non-secret fields kept (UI spec 5.3)."""
+
+        self.send_html(page("Add a server", cleanup_view.render_add_form(csrf(session), values, error), session),
+                       status)
+
+    def name_refused(self, session, values):
+        """Answer a refused name at scan or enrolment, or return False when it
+        looks free. Non-owners always get the same 409 response (UI spec 5.1)."""
+
+        name = values.get("name", "")
+        if not TARGET_RE.fullmatch(name):
+            self.add_page(session, values, cleanup_view.esc(cleanup_view.INVALID_NAME), HTTPStatus.BAD_REQUEST)
+            return True
+        taken = self.app.check_name_availability(session["user"], name)
+        if taken is None:
+            return False
+        self.add_page(session, values, cleanup_view.collision_message(taken[0], name, taken[1]),
+                      HTTPStatus.CONFLICT)
+        return True
+
+    def workspace(self, session, token=None):
+        # The flash comes first in <main>, right after the heading (UI spec 9.1).
+        body = cleanup_view.render_flash(self.app.sessions.pop_flash(token))
+        body += ('<p class="hint">Resume with a saved server or connect a new one.</p>'
                 '<div class="options">'
                 '<a class="card option" href="/servers"><strong>Saved servers</strong>'
                 '<span class="hint">Choose from your inventory and open its applications.</span></a>'
@@ -1497,6 +1695,7 @@ class Handler(BaseHTTPRequestHandler):
             body += ('<h2>This setup only</h2><p class="hint">Servers you connected without saving. '
                      'Only you see them.</p><table><tr><th scope="col">Server</th><th scope="col">Host</th>'
                      f'<th scope="col">Access ends</th><th scope="col">Open</th><th scope="col"></th></tr>{rows}</table>')
+        body += cleanup_view.render_pending(self.app.pending_cleanup_of(session["user"]), csrf(session))
         self.send_html(page("Workspace", body, session))
 
     def saved_servers(self, session):
@@ -1868,27 +2067,22 @@ class Handler(BaseHTTPRequestHandler):
             if len(parts) == 4 and parts[1] == "servers" and parts[3] == "plan":
                 return self.post_single_plan(user, parts[2], form)
             if len(parts) == 4 and parts[1] == "servers" and parts[3] == "end":
-                # Round 6: end the connection this form was rendered for, never
-                # a newer one that reused its name since.
-                target, tag = parts[2], form.get("connection", "")
-                if not TARGET_RE.fullmatch(target):
-                    raise ValueError("Invalid server.")
-                if not tag:
-                    raise ValueError("This page is out of date; reload it and end access again.")
-                with self.app.lock:
-                    meta = self.app.temporary.get(target)
-                    current = meta is not None and meta["owner"] == user and meta["tag"] == tag
-                if not current:
-                    raise ValueError(f"That access to {target} has already ended, so nothing was removed. "
-                                     "Any newer connection with this name was left as it is.")
-                if not self.app.end_temporary(user, target, "ended by the user", tag):
-                    raise ValueError("Access could not be removed yet (a run or another removal is still going, "
-                                     "or the server did not answer). It stops working at its expiry time anyway.")
+                # Ends the connection its form was rendered for (round 6), for its
+                # owner only, and reports the settled outcome once (UI spec 7.1).
+                code, expires = self.app.end_temporary_result(user, parts[2], "ended by the user",
+                                                              form.get("connection", ""))
+                self.app.sessions.set_flash(token, cleanup_view.flash("end", code, parts[2], expires))
+                return self.redirect("/")
+            if len(parts) == 5 and parts[1] == "servers" and parts[3:] == ["cleanup", "retry"]:
+                # One claim with the sweeper; one generic refusal (UI spec 6).
+                code, expires = self.app.retry_cleanup(user, parts[2], form.get("connection", ""))
+                shown = parts[2] if code != "refused" else ""
+                self.app.sessions.set_flash(token, cleanup_view.flash("retry", code, shown, expires))
                 return self.redirect("/")
             if path == "/servers/scan":
                 return self.post_scan(session, form)
             if path == "/servers/enrol":
-                return self.post_enrol(user, form)
+                return self.post_enrol(session, form)
             parts = path.split("/")
             if len(parts) == 4 and parts[1] == "plans" and PLAN_ID_RE.fullmatch(parts[2]):
                 plan_id, action = parts[2], parts[3]
@@ -1971,8 +2165,12 @@ class Handler(BaseHTTPRequestHandler):
 
     def post_scan(self, session, form):
         host, user = form.get("host", "").strip(), form.get("user", "").strip()
-        port = int(form.get("port") or 22)
         name = form.get("name", "").strip()
+        values = {"name": name, "host": host, "port": form.get("port", ""), "user": user,
+                  "lab": form.get("lab") == "1", "save": form.get("save") == "1"}
+        if self.name_refused(session, values):  # before any network step (UI spec 5)
+            return
+        port = int(form.get("port") or 22)
         keys = enrolment.scan(host, port)
         pending = secrets.token_hex(8)
         with self.app.lock:
@@ -1994,32 +2192,30 @@ class Handler(BaseHTTPRequestHandler):
                 f'<button>{"Confirm key and save server" if save else "Confirm key and connect for this setup"}</button></form>')
         self.send_html(page(f"Add {name}", body, session))
 
-    def post_enrol(self, user, form):
+    def post_enrol(self, session, form):
+        user = session["user"]
         with self.app.lock:
             pending = self.app.pending.pop(form.get("pending", ""), None)
         if pending is None or pending["by"] != user or time.time() - pending["at"] > 600:
             raise ValueError("The host key check expired; start again.")
-        if not pending.get("save"):
-            meta = self.app.add_temporary(user, pending, form.get("password", ""), form.get("fingerprint", ""))
-            return self.redirect(f"/servers/{meta['target_id']}/apps")
-        entry = self.app.add_saved(user, pending, form.get("password", ""), form.get("fingerprint", ""))
+        try:
+            if not pending.get("save"):
+                meta = self.app.add_temporary(user, pending, form.get("password", ""), form.get("fingerprint", ""))
+                return self.redirect(f"/servers/{meta['target_id']}/apps")
+            entry = self.app.add_saved(user, pending, form.get("password", ""), form.get("fingerprint", ""))
+        except NameTaken:
+            # reserve_name stays the lock; the answer is the scan's (UI spec 5).
+            values = {k: pending.get(k) for k in ("name", "host", "port", "user", "lab", "save")}
+            if not self.name_refused(session, values):
+                self.add_page(session, values, cleanup_view.collision_message("generic", values["name"]),
+                              HTTPStatus.CONFLICT)
+            return
         self.redirect(f"/servers/{entry['target_id']}")
 
 
 LOGIN_FORM = ('<form method="post" action="/login"><label>User <input name="user" autocomplete="username" required></label>'
               '<label>Password <input type="password" name="password" autocomplete="current-password" required></label>'
               '<button>Log in</button></form>')
-ADD_FORM = ('<form method="post" action="/servers/scan">{csrf}'
-            '<label>Name <input name="name" pattern="[a-z0-9][a-z0-9_-]{{0,63}}" required></label>'
-            '<label>Host <input name="host" required></label>'
-            '<label>Port <input name="port" type="number" value="22" min="1" max="65535"></label>'
-            '<label>SSH user <input name="user" required></label>'
-            '<label><input type="checkbox" name="lab" value="1"> lab server</label>'
-            '<label><input type="checkbox" name="save" value="1"> Save this server for future use</label>'
-            '<p class="hint">Not saved: DSSA installs a key for this setup only. It stops working after '
-            '60 minutes, and DSSA removes it after a successful run, when you sign out or end access. '
-            'Nothing is added to Saved servers.</p>'
-            '<button>Read its host key</button></form>')
 
 
 def serve(app, host, port, certfile=None, keyfile=None):

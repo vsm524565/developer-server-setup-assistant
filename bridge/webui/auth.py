@@ -133,7 +133,25 @@ class Sessions:
                 del self._sessions[token]
                 return None
             session["seen"] = now
-            return dict(session)
+            view = dict(session)
+            view.pop("flash", None)  # read only through pop_flash
+            return view
+
+    def set_flash(self, token, flash):
+        """Keep one message for this session's next page (pending-cleanup UI
+        spec, section 8). Session-scoped: it goes with logout or expiry."""
+
+        with self._lock:
+            session = self._sessions.get(token)
+            if session is not None:
+                session["flash"] = flash
+
+    def pop_flash(self, token):
+        """The session's message, once: a reload shows it no more."""
+
+        with self._lock:
+            session = self._sessions.get(token)
+            return session.pop("flash", None) if session is not None else None
 
     def logout(self, token):
         with self._lock:
