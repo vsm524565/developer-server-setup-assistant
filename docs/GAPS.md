@@ -36,3 +36,7 @@
   `check_approval` could also repeat the installer disclosure check to reject
   an unexpired approval minted by older code against the same definition.
   Re-plan and approve again when carrying an approval across this change.
+
+- [LOW] Web UI browser acceptance deferred a sticky catalog selection panel,
+  a clearer return link from completed plans, consistent spacing between
+  cards, and minor form layout polish.

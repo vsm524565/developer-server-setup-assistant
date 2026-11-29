@@ -90,9 +90,9 @@ Requirements", item 1):
   offers all four: the planner decides. A control panel in the record
   marks the apps it owns "Managed by <panel>" (the same ownership the
   planner uses); a panel installed some other way is found at planning.
-- **Review plan** sends exactly one server, one component and one
-  operation to the planner. A repeated or unknown field is refused before
-  planning. Drafts are allowed only on lab servers and only for install.
+- **Review plan** sends one server, one or more selected components and one
+  shared operation to the planner, as described in Decision A below.
+  Drafts are allowed only on lab servers and only for install.
 - A plan where nothing can run says so and keeps every held or blocked
   reason; it offers no Approve or Apply.
 
@@ -112,10 +112,8 @@ Items 2 and 3 (2026-11-25, `docs/design/webui-temporary-access-and-approval.md`)
 - **Approve plan:** tick "I reviewed the target, operation and warnings";
   typed names stay for risky actions. Only the approver can apply.
 
-The earlier form below is kept at **/batch** (linked from Saved servers)
-until the single-approval change (requirements item 3) decides how
-several servers or applications are handled. Multi-app actions are
-deferred in the new flow.
+The earlier batch form remains at **/batch**, linked from Saved servers.
+The catalog flow plans for one server at a time.
 
 **Decision (2026-11-26): A, a selection list.** Each catalog row gets a
 checkbox. The panel shows "Selected (n)" with one action for all of them,

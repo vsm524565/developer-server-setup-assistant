@@ -74,3 +74,35 @@ V1 will not:
 - Replace InfraGuard.
 
 These capabilities may be evaluated in later versions.
+
+## Web UI Integration Requirements
+
+These requirements apply to the web UI after the original CLI V1 scope.
+See the [Web UI design](design/web-ui.md), the
+[design and Claude Code handoff Page](https://chatgpt.com/space/page_bde7d012ad788191acd875120d946cdd)
+and the [panel access requirements](design/panels.md).
+
+1. **Workspace and catalog.** Reuse DSSA's sign-in and session. After sign-in,
+   show Saved servers and Add server. Open the shared searchable application
+   catalog from the saved inventory. Use keyboard-accessible selectable rows.
+   Send one target, one or more selected components and one shared operation
+   to the existing planner, following Decision A.
+   Show installed state and backend reasons for held or blocked plans.
+2. **Optional server saving.** Collect SSH connection details and verify the
+   host key. Persist the server only when the user selects Save server.
+   Otherwise use an expiring connection scoped to the user through plan and
+   execution, without creating an inventory entry or leaving an authorized
+   key on the target.
+3. **Plan approval and jobs.** Show the target, planned action and backend
+   findings. Require one explicit approval for the reviewed plan and a
+   separate Apply action. Preserve exact plan and host-key binding, expiry,
+   single-use approval and sudo verification. Reuse existing jobs for
+   progress, results and operator-safe logs.
+
+Verify sign-in and navigation, saved and empty inventories, keyboard
+selection, multiple components reaching one plan with one operation, and
+blocked-plan handling.
+For subsequent changes, verify temporary-connection cleanup and rejected
+stale, modified or replayed approvals. Preserve existing local changes and
+return changed paths, exact test commands and results, and remaining gaps.
+Push and merge require explicit owner approval.
