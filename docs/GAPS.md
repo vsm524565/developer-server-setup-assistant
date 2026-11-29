@@ -40,3 +40,7 @@
 - [LOW] Web UI browser acceptance deferred a sticky catalog selection panel,
   a clearer return link from completed plans, consistent spacing between
   cards, and minor form layout polish.
+
+- [LOW] The Web UI theme adopts the design preview's sidebar and palette.
+  The preview's brand block and current-page navigation styling remain
+  visual polish items.
