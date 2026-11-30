@@ -2897,7 +2897,9 @@ class LegacyPlanTests(HttpBase):
         self.assertEqual(response.status, 200)
         self.assertIn("<dt>Server</dt><dd>tmp1</dd>", body)
         self.assertIn("haproxy", body)
-        self.assertIn("Already run: status <b>completed</b> (haproxy: installed)", body)
+        self.assertIn("<h2>Saved run report</h2>", body)
+        self.assertIn("Status <b>completed</b>", body)
+        self.assertIn("<tr><td>haproxy</td><td>installed</td></tr>", body)
         self.assertIn("earlier temporary connection to <b>tmp1</b> before ownership was recorded", body)
         for action in ("approve", "apply", "report", "resume"):
             self.assertNotIn(f"/plans/{self.IDS['owned']}/{action}", body, "read only")
@@ -2945,6 +2947,126 @@ class LegacyPlanTests(HttpBase):
                                                   f"csrf={token}&reviewed=1", cookie)
                     self.assertEqual(response.status, 400)
                     self.assertIn("before ownership was recorded", body)
+
+    # --- the Saved run report on a historical plan ----------------------------
+
+    def bound_owned(self):
+        plan_id = self.IDS["owned"]
+        self.app.write_plan_owner(plan_id, {"owner": "alice", "connection": "dssa-temp-" + "c" * 16,
+                                            "target": "tmp1", "source": "bound"})
+        return plan_id
+
+    def save_summary(self, plan_id, content):
+        runs = self.state / "developer-server-setup-assistant/runs" / plan_id
+        runs.mkdir(parents=True, exist_ok=True)
+        path = runs / "summary.json"
+        if isinstance(content, bytes):
+            path.write_bytes(content)
+        else:
+            path.write_text(content if isinstance(content, str) else json.dumps(content))
+        return path
+
+    @contextlib.contextmanager
+    def offline(self):
+        """Reading history must never contact a server or start a run."""
+        never = AssertionError("no SSH or job for a historical plan")
+        self.app.jobs = mock.Mock(start=mock.Mock(side_effect=never), recent=mock.Mock(side_effect=never))
+        with self.no_preflight(), \
+             mock.patch("bridge.components.run._stream", side_effect=never), \
+             mock.patch("bridge.components.run.report", side_effect=never), \
+             mock.patch("bridge.components.run.read_record", side_effect=never), \
+             mock.patch("bridge.components.run.check_login", side_effect=never), \
+             mock.patch("subprocess.Popen", side_effect=never), \
+             mock.patch("subprocess.run", side_effect=never):
+            yield
+
+    def read_owned(self, cookie, plan_id=None):
+        plan_id = plan_id or self.IDS["owned"]
+        with self.stored(self.full_plan("owned")), self.offline():
+            return self.request("GET", f"/plans/{plan_id}", cookie=cookie)
+
+    def test_the_owner_reads_the_saved_report_after_access_ended(self):
+        plan_id = self.bound_owned()
+        self.save_summary(plan_id, {"status": "partial", "finished_at": "2026-11-26T03:15:00Z",
+                                    "results": [{"component": "haproxy", "outcome": "failed_rolled_back",
+                                                 "failure": "secret detail <b>"}]})
+        response, body = self.read_owned(self.login())
+        self.assertEqual(response.status, 200)
+        self.assertIn("<h2>Saved run report</h2>", body)
+        self.assertIn("Status <b>partial</b> · finished 2026-11-26T03:15:00Z", body)
+        self.assertIn("<tr><td>haproxy</td><td>failed_rolled_back</td></tr>", body)
+        self.assertIn("the server was not contacted", body)
+        self.assertNotIn("secret detail", body, "only allowlisted fields are shown")
+        for action in ("approve", "apply", "report", "resume"):
+            self.assertNotIn(f"/plans/{plan_id}/{action}", body, "read only")
+
+    def test_a_missing_summary_is_reported_plainly(self):
+        self.bound_owned()
+        response, body = self.read_owned(self.login())
+        self.assertEqual(response.status, 200)
+        self.assertIn("No saved run report for this plan on this machine.", body)
+
+    def test_malformed_summaries_are_handled(self):
+        plan_id = self.bound_owned()
+        cookie = self.login()
+        for content in ("{not json", "[1, 2]", json.dumps({"status": "completed", "results": "haproxy"}),
+                        b"\xff\xfe{}", "[" * 2000 + "]" * 2000):
+            with self.subTest(content=content[:12]):
+                self.save_summary(plan_id, content)
+                response, body = self.read_owned(cookie)
+                self.assertEqual(response.status, 200)
+                self.assertIn("The saved run report could not be read.", body)
+
+    def test_unknown_values_are_never_echoed(self):
+        plan_id = self.bound_owned()
+        self.save_summary(plan_id, {"status": "<script>alert(1)</script>", "finished_at": "<i>now</i>",
+                                    "results": [{"component": "haproxy", "outcome": "<img src=x>"},
+                                                {"component": "<svg onload=x>", "outcome": "installed"},
+                                                {"component": ["haproxy"], "outcome": "removed"},
+                                                "not an object"]})
+        response, body = self.read_owned(self.login())
+        self.assertEqual(response.status, 200)
+        self.assertIn("Status <b>unrecognised</b>.", body)
+        self.assertIn("<tr><td>haproxy</td><td>unrecognised</td></tr>", body)
+        for raw in ("<script>", "alert(1)", "<img", "<svg", "onload", "<i>now"):
+            self.assertNotIn(raw, body)
+
+    def test_a_symlinked_summary_is_not_followed(self):
+        plan_id = self.bound_owned()
+        outside = Path(self.tmp.name) / "elsewhere.json"
+        outside.write_text(json.dumps({"status": "completed", "results": []}))
+        runs = self.state / "developer-server-setup-assistant/runs" / plan_id
+        runs.mkdir(parents=True)
+        (runs / "summary.json").symlink_to(outside)
+        response, body = self.read_owned(self.login())
+        self.assertIn("No saved run report for this plan on this machine.", body)
+        self.assertNotIn("Status <b>completed</b>", body)
+
+    def test_the_report_is_refused_to_another_user_and_a_replacement_owner(self):
+        plan_id = self.bound_owned()
+        self.save_summary(plan_id, {"status": "completed",
+                                    "results": [{"component": "haproxy", "outcome": "installed"}]})
+        self.app.users.add("bob", "another long password")
+        bob = self.sign_in("bob", "another long password")
+        alice = self.login()
+        from bridge.webui import app as webui_app
+        spy = mock.patch.object(webui_app, "saved_run_report", wraps=webui_app.saved_run_report)
+        with spy as reader:
+            response, body = self.read_owned(bob)
+        self.assertEqual(response.status, 404)
+        self.assertNotIn("Saved run report", body)
+        reader.assert_not_called()  # authorized before the summary is read
+        # Bob now holds a replacement connection with the same name.
+        self.app.temporary["tmp1"] = {"owner": "bob", "tag": "dssa-temp-" + "b" * 16, "target_id": "tmp1",
+                                      "host": "203.0.113.9", "entry": {"target_id": "tmp1"}}
+        response, body = self.read_owned(bob)
+        self.assertEqual(response.status, 404)
+        self.assertNotIn("Saved run report", body)
+        self.assertNotIn("installed", body)
+        # The recorded owner still reads it, without using Bob's connection.
+        response, body = self.read_owned(alice)
+        self.assertEqual(response.status, 200)
+        self.assertIn("<tr><td>haproxy</td><td>installed</td></tr>", body)
 
     def test_a_stored_plan_without_any_audit_evidence(self):
         self.config.audit.write_text("")

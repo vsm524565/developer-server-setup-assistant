@@ -1510,6 +1510,54 @@ def already_run(plan_id):
             f'make a new plan to run again.</p>')
 
 
+SAVED_STATUSES = {"completed", "partial", "needs_review", "refused"}
+SAVED_OUTCOMES = {"installed", "verified", "removed", "updated", "adopted", "held", "drift_skipped",
+                  "error", "failed_rolled_back", "rollback_incomplete", "verification_failed",
+                  "not_attempted", "undone_all_or_nothing"}
+SAVED_AT_RE = re.compile(r"^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}Z$")
+SAVED_SUMMARY_LIMIT = 1 << 20
+
+
+def saved_run_report(plan_id, plan):
+    """The Saved run report for an authorized reader of a historical plan:
+    read from this machine only (no SSH, no job). Only known statuses and
+    outcomes, for components in the plan, are shown; anything else is
+    reported as unreadable rather than echoed."""
+
+    heading = '<section class="saved-report"><h2>Saved run report</h2>'
+    saved = run.runs_dir() / plan_id / "summary.json"
+    if saved.is_symlink() or not saved.is_file():
+        return heading + '<p>No saved run report for this plan on this machine.</p></section>'
+    unreadable = heading + '<p class="warn">The saved run report could not be read.</p></section>'
+    try:
+        with saved.open("rb") as report:
+            data = report.read(SAVED_SUMMARY_LIMIT + 1)
+        if len(data) > SAVED_SUMMARY_LIMIT:
+            return unreadable
+        summary = json.loads(data.decode("utf-8"))
+    except (OSError, ValueError, RecursionError):
+        return unreadable
+    if not isinstance(summary, dict) or not isinstance(summary.get("results", []), list):
+        return unreadable
+    status = summary.get("status")
+    status = status if isinstance(status, str) and status in SAVED_STATUSES else "unrecognised"
+    at = summary.get("finished_at")
+    known = {s.get("component") for s in plan.get("steps", []) if isinstance(s, dict)}
+    rows = []
+    for entry in summary.get("results", []):
+        component = entry.get("component") if isinstance(entry, dict) else None
+        if not isinstance(component, str) or component not in known:
+            continue
+        outcome = entry.get("outcome")
+        outcome = outcome if isinstance(outcome, str) and outcome in SAVED_OUTCOMES else "unrecognised"
+        rows.append(f'<tr><td>{esc(component)}</td><td>{esc(outcome)}</td></tr>')
+    finished = (f' · finished {esc(at)}' if isinstance(at, str) and SAVED_AT_RE.fullmatch(at) else "")
+    table = (f'<table><tr><th>Component</th><th>Outcome</th></tr>{"".join(rows)}</table>' if rows
+             else '<p>No component results were saved.</p>')
+    return (heading + f'<p>Status <b>{esc(status)}</b>{finished}. Read from this machine; '
+            f'the server was not contacted.</p>{table}</section>')
+
+
 def confirm_fields(plan):
     out = []
     for name, what, warnings in risky_steps(plan, include_drafts=True):
@@ -1968,10 +2016,12 @@ class Handler(BaseHTTPRequestHandler):
 
         target = plan["target"]["target_id"]
         legacy = self.app.plan_owners[plan_id]["connection"] is None
-        body = plan_summary(plan) + already_run(plan_id)
+        # Authorized by plan_page (recorded owner) before this reads anything.
+        body = plan_summary(plan) + saved_run_report(plan_id, plan)
         body += (f'<p class="notice" role="status">This plan was made on an earlier temporary connection to '
                  f'<b>{esc(target)}</b>{" before ownership was recorded" if legacy else ", which has ended"}. '
-                 f'You can read it here, but it cannot be approved, applied, reported or resumed. '
+                 f'You can read it and its saved run report here, but it cannot be approved, applied, '
+                 f'reported on the server again or resumed. '
                  f'To work on the server, connect again and make a new plan.</p>')
         self.send_html(page("Plan", body, session))
 
