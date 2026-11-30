@@ -521,6 +521,30 @@ class App:
         meta = self.temporary.get(target)
         return owner["connection"] is None or meta is None or meta.get("tag") != owner["connection"]
 
+    def connection_host(self, plan_id):
+        """The address a bound temporary plan's own connection used, from the
+        local audit line that created it (offline; None when unknown)."""
+
+        owner = self.plan_owners.get(plan_id) or {}
+        tag = owner.get("connection")
+        if not tag or not owner.get("owner"):
+            return None
+        host = None
+        try:
+            with open(self.config.audit, encoding="utf-8", errors="replace") as handle:
+                for line in handle:
+                    try:
+                        event = json.loads(line)
+                    except (ValueError, RecursionError):
+                        continue
+                    if (isinstance(event, dict) and event.get("action") == "temp_access_created"
+                            and event.get("connection") == tag and event.get("user") == owner["owner"]
+                            and event.get("target") == owner.get("target")):
+                        host = event.get("host")
+        except OSError:
+            return None
+        return host if isinstance(host, str) and enrolment.HOST_RE.fullmatch(host) else None
+
     @contextlib.contextmanager
     def bound_action(self, user, plan_id):
         """Approve, apply, report and resume act through the connection that
@@ -1518,11 +1542,35 @@ SAVED_AT_RE = re.compile(r"^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}Z$")
 SAVED_SUMMARY_LIMIT = 1 << 20
 
 
-def saved_run_report(plan_id, plan):
+def aapanel_access_html(entry, host):
+    """aaPanel's verified HTTPS login from a saved result: shown only when
+    the panel was installed by that run and every field is exactly what
+    DSSA sets (vendor-selected port, /aapanel, user aapanel). Never the
+    password: it stays root-only on the server."""
+
+    access = entry.get("access")
+    if entry.get("outcome") != "installed" or not isinstance(access, dict):
+        return ""
+    port = access.get("port")
+    if (access.get("scheme") != "https" or access.get("path") != "/aapanel"
+            or access.get("username") != "aapanel" or type(port) is not int or not 1 <= port <= 65535):
+        return ""
+    address = host if host else "SERVER-ADDRESS"
+    note = "" if host else " Replace SERVER-ADDRESS with the address you connected to."
+    return (f'<div class="panel-access"><h3>aaPanel login</h3><dl class="meta">'
+            f'<div><dt>URL</dt><dd><code>https://{esc(address)}:{port}/aapanel</code></dd></div>'
+            f'<div><dt>Username</dt><dd><code>aapanel</code></dd></div></dl>'
+            f'<p>Verified on the server after install (entrance, username and HTTPS page).{esc(note)} '
+            f'The password is not shown here: it is stored root-only in '
+            f'<code>/root/.dssa/aapanel-password</code> on the server.</p></div>')
+
+
+def saved_run_report(plan_id, plan, host=None):
     """The Saved run report for an authorized reader of a historical plan:
     read from this machine only (no SSH, no job). Only known statuses and
     outcomes, for components in the plan, are shown; anything else is
-    reported as unreadable rather than echoed."""
+    reported as unreadable rather than echoed. host: the plan's own
+    connection address, for aaPanel's login URL."""
 
     heading = '<section class="saved-report"><h2>Saved run report</h2>'
     saved = run.runs_dir() / plan_id / "summary.json"
@@ -1543,7 +1591,7 @@ def saved_run_report(plan_id, plan):
     status = status if isinstance(status, str) and status in SAVED_STATUSES else "unrecognised"
     at = summary.get("finished_at")
     known = {s.get("component") for s in plan.get("steps", []) if isinstance(s, dict)}
-    rows = []
+    rows, extras = [], []
     for entry in summary.get("results", []):
         component = entry.get("component") if isinstance(entry, dict) else None
         if not isinstance(component, str) or component not in known:
@@ -1551,11 +1599,13 @@ def saved_run_report(plan_id, plan):
         outcome = entry.get("outcome")
         outcome = outcome if isinstance(outcome, str) and outcome in SAVED_OUTCOMES else "unrecognised"
         rows.append(f'<tr><td>{esc(component)}</td><td>{esc(outcome)}</td></tr>')
+        if component == "aapanel":
+            extras.append(aapanel_access_html(entry, host))
     finished = (f' · finished {esc(at)}' if isinstance(at, str) and SAVED_AT_RE.fullmatch(at) else "")
     table = (f'<table><tr><th>Component</th><th>Outcome</th></tr>{"".join(rows)}</table>' if rows
              else '<p>No component results were saved.</p>')
     return (heading + f'<p>Status <b>{esc(status)}</b>{finished}. Read from this machine; '
-            f'the server was not contacted.</p>{table}</section>')
+            f'the server was not contacted.</p>{table}{"".join(extras)}</section>')
 
 
 def confirm_fields(plan):
@@ -2017,7 +2067,7 @@ class Handler(BaseHTTPRequestHandler):
         target = plan["target"]["target_id"]
         legacy = self.app.plan_owners[plan_id]["connection"] is None
         # Authorized by plan_page (recorded owner) before this reads anything.
-        body = plan_summary(plan) + saved_run_report(plan_id, plan)
+        body = plan_summary(plan) + saved_run_report(plan_id, plan, self.app.connection_host(plan_id))
         body += (f'<p class="notice" role="status">This plan was made on an earlier temporary connection to '
                  f'<b>{esc(target)}</b>{" before ownership was recorded" if legacy else ", which has ended"}. '
                  f'You can read it and its saved run report here, but it cannot be approved, applied, '

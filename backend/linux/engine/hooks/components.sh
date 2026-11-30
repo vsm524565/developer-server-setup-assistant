@@ -111,17 +111,19 @@ verify_panel_directadmin() { _dssa_verify_panel directadmin; }
 # aapanel_configure_access  setup (a step, after the vendor installer):
 #   on a verified build only, set user aapanel (bt 6), a generated password
 #   (bt 5) and entrance /aapanel (bt 28) through the vendor's stdin CLI, then
-#   read every field back and wait for the panel's loopback page. bt 8 (port,
-#   with vendor firewall changes) is never run, so the port stays the one the
-#   vendor picked and access details stay withheld. The password stays in the
+#   read every field back and wait for the panel's loopback HTTPS page. bt 8
+#   (port, with vendor firewall changes) is never run, so the port stays the
+#   one the vendor picked; once every check passes, that read-back port is
+#   published with the entrance and username. The password stays in the
 #   root-only /root/.dssa/aapanel-password (reused on a retry, never rotated)
 #   and reaches bt 5 only as stdin from that file, in its own session (no
 #   controlling terminal), with tracing off and all vendor output discarded.
-#   A non-secret record goes to /root/.dssa/aapanel-access.json.
+#   A non-secret record goes to /root/.dssa/aapanel-access.json; apply copies
+#   its published access (never the password) into the run summary
+#   (aapanel_published_access).
 
 DSSA_AAPANEL_USER=aapanel
 DSSA_AAPANEL_ENTRANCE=/aapanel
-DSSA_AAPANEL_PORT=8083          # the published port; DSSA does not set it yet
 DSSA_AAPANEL_READY_DEADLINE=60  # seconds to wait for the loopback page
 DSSA_AAPANEL_READY_INTERVAL=2
 DSSA_AAPANEL_UA='Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/130.0 Safari/537.36'
@@ -284,16 +286,18 @@ _aapanel_safe_secret() {
 }
 
 # The non-secret access record. $1-$4: verified flags (true/false) for the
-# port (the published 8083), entrance, username and loopback page. The
-# password is never verified here: a page response cannot prove it.
+# port read-back (the vendor-selected port), entrance, username and loopback
+# HTTPS page; $5: the read-back port (empty when unreadable). The password is
+# never verified here: a page response cannot prove it.
 _aapanel_access_record() {
     jq -cn --argjson port "$1" --argjson entrance "$2" --argjson user "$3" --argjson ready "$4" \
-        --arg u "$DSSA_AAPANEL_USER" --arg e "$DSSA_AAPANEL_ENTRANCE" --argjson p "$DSSA_AAPANEL_PORT" '
-        {verified: {port: $port, entrance: $entrance, username: $user, endpoint: $ready, password: false},
+        --arg n "${5:-}" --arg u "$DSSA_AAPANEL_USER" --arg e "$DSSA_AAPANEL_ENTRANCE" '
+        ($port and ($n | test("^[1-9][0-9]{0,4}$")) and (($n | tonumber? // 0) <= 65535)) as $port
+        | {verified: {port: $port, entrance: $entrance, username: $user, endpoint: $ready, password: false},
          password_file: "/root/.dssa/aapanel-password",
          note: "The password was submitted on stdin; only a login can confirm it."}
         + if $port and $entrance and $user and $ready
-          then {published: true, access: {port: $p, path: $e, username: $u}}
+          then {published: true, access: {scheme: "https", port: ($n | tonumber), path: $e, username: $u}}
           else {published: false,
                 withheld: [if $port | not then "port" else empty end,
                            if $entrance | not then "entrance" else empty end,
@@ -371,8 +375,8 @@ aapanel_configure_access() {
     local port_ok=false entrance_ok=false user_ok=false ready=false failed=false
     # Decimal only: a leading zero (octal in bash arithmetic) is malformed.
     if port="$(_aapanel_read_field port.pl '^[1-9][0-9]{0,4}$')" && (( 10#$port <= 65535 )); then
-        if [[ "$port" == "$DSSA_AAPANEL_PORT" ]]; then port_ok=true
-        else echo "aapanel: the panel uses a vendor-selected port, not $DSSA_AAPANEL_PORT; access details withheld" >&2; fi
+        port_ok=true
+        echo "aapanel: the panel uses its vendor-selected port (bt 8 is not run)" >&2
     else
         port=""; failed=true
         echo "aapanel: port read-back is missing or malformed" >&2
@@ -394,11 +398,34 @@ aapanel_configure_access() {
     if [[ -n "$port" && "$entrance_ok" == true ]]; then
         scheme=http; [[ -e "$(_aapanel_panel_dir)/data/ssl.pl" ]] && scheme=https
         if _aapanel_ready "$scheme" "$port" "$DSSA_AAPANEL_ENTRANCE" "$dir"; then
-            ready=true; echo "aapanel: the panel page answers on loopback ($scheme)" >&2
+            echo "aapanel: the panel page answers on loopback ($scheme)" >&2
+            # Only an HTTPS login is published.
+            if [[ "$scheme" == https ]]; then ready=true
+            else echo "aapanel: the panel does not use HTTPS; access details withheld" >&2; fi
         else failed=true; fi
     fi
-    record="$(_aapanel_access_record "$port_ok" "$entrance_ok" "$user_ok" "$ready")" &&
+    record="$(_aapanel_access_record "$port_ok" "$entrance_ok" "$user_ok" "$ready" "$port")" &&
         _aapanel_write_record "$dir" "$record" || { echo "aapanel: cannot write the access record" >&2; return 1; }
+    [[ "$ready" == true && "$user_ok" == true && "$port_ok" == true ]] ||
+        echo "aapanel: access details withheld until every check passes" >&2
     echo "aapanel: the password is set but unconfirmed until a login" >&2
     [[ "$failed" == false ]]
+}
+
+# The access details to copy into the run summary: the published, verified
+# HTTPS login only (scheme, port, entrance and username), or nothing. The
+# record must be a small regular file; the password file is never read.
+aapanel_published_access() {
+    local rec="${DSSA_ROOT:-}/root/.dssa/aapanel-access.json" size
+    [[ -f "$rec" && ! -L "$rec" ]] || return 0
+    size="$(stat -c %s -- "$rec" 2>/dev/null)" && (( size <= 4096 )) || return 0
+    jq -ces --arg u "$DSSA_AAPANEL_USER" --arg e "$DSSA_AAPANEL_ENTRANCE" '
+        select(length == 1) | .[0]
+        | select(type == "object" and .published == true
+               and .verified.port == true and .verified.entrance == true
+               and .verified.username == true and .verified.endpoint == true)
+        | .access
+        | select(type == "object" and .scheme == "https" and .path == $e and .username == $u
+                 and (.port | type == "number" and . == floor and . >= 1 and . <= 65535))
+        | {scheme, port, path, username}' "$rec" 2>/dev/null || true
 }

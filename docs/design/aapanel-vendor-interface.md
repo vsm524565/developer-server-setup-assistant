@@ -111,8 +111,14 @@ output.
   request uses no curl config file (`-q`) and no proxy (proxy variables
   cleared, `--noproxy '*'`), only the expected scheme, a fixed browser
   User-Agent and no redirects, and the body is discarded;
-- withholds the access details while the port is vendor-selected, which is
-  always the case without bt 8, and records the password as unconfirmed.
+- publishes the access details (scheme `https`, the read-back
+  vendor-selected port, `/aapanel`, `aapanel`) only when the port,
+  entrance, username and HTTPS page checks all pass; otherwise it lists
+  what was withheld. The password is always recorded as unconfirmed.
+  `apply_plan` copies a published login into the aaPanel result of the run
+  summary (`aapanel_published_access`, never the password file), and the
+  Web UI shows it on the owner's saved run report with the address of that
+  plan's own connection, read from the local audit (2026-11-30).
 
 Allowlist entries. **Ubuntu 24.04 is active** since 2026-11-28 (Vivek's
 approval, before its first enabled lab run). First enabled run, 2026-11-28,

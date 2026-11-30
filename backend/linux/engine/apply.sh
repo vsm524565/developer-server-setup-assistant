@@ -23,6 +23,23 @@
 #             4 rollback incomplete or engine error (server needs review),
 #             2 refused before any change.
 
+# aaPanel installed by this run: copy its verified, published login (scheme,
+# port, entrance, username; never the password) into its result, for the
+# owner's saved run report. Prints RESULTS_JSON, unchanged otherwise.
+_apply_attach_panel_access() {
+    local results="$1" access=""
+    if declare -F aapanel_published_access >/dev/null &&
+       jq -e 'any(.[]; .component == "aapanel" and .outcome == "installed")' <<< "$results" >/dev/null 2>&1; then
+        access="$(aapanel_published_access)"
+    fi
+    if [[ -n "$access" ]]; then
+        jq -c --argjson a "$access" '
+            map(if .component == "aapanel" and .outcome == "installed" then . + {access: $a} else . end)' <<< "$results"
+    else
+        printf '%s\n' "$results"
+    fi
+}
+
 # Usage: apply_plan PLAN_JSON DEFINITIONS_JSON
 #   DEFINITIONS_JSON: [{"id": ..., "content": "<exact definition text>"}]
 apply_plan() {
@@ -240,6 +257,8 @@ apply_plan() {
                     else . end)' <<< "$results")"
         done < <(jq -r '[.[] | select(.outcome | IN("installed", "removed", "updated", "adopted")) | .component] | reverse[]' <<< "$results")
     fi
+
+    results="$(_apply_attach_panel_access "$results")"
 
     end_transaction "$plan_id" "$results" || {
         _tx_fail "Could not record the transaction result."

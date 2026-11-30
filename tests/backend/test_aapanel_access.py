@@ -91,6 +91,8 @@ INSTALLER = ("#!/bin/bash\n"
              "exit 0\n")
 
 OPS = "5,6,28"
+VENDOR_ACCESS = {"scheme": "https", "port": 19025, "path": "/aapanel", "username": "aapanel"}
+APPLY = Path(__file__).resolve().parents[2] / "backend/linux/engine/apply.sh"
 
 
 def sha(text):
@@ -158,8 +160,9 @@ class AapanelAccessTests(PanelServer):
         with tempfile.TemporaryDirectory() as runs:
             (Path(runs) / PLAN_A).mkdir()
             (Path(runs) / PLAN_A / "summary.json").write_text(json.dumps({"status": "done", "results": [result]}))
+            plan = {"steps": [{"component": "aapanel"}]}
             with mock.patch.object(webui_app.run, "runs_dir", return_value=Path(runs)):
-                return webui_app.already_run(PLAN_A)
+                return webui_app.already_run(PLAN_A) + webui_app.saved_run_report(PLAN_A, plan, "203.0.113.5")
 
     def surfaces(self, run, result):
         """Every DSSA output surface plus what the vendor CLI received
@@ -286,12 +289,12 @@ class AapanelAccessTests(PanelServer):
         self.assertEqual(argv, [wrapper, "6", wrapper, "5", wrapper, "28"], "the verified absolute wrapper")
         self.assertEqual(self.state_text("bt_8_called"), "", "bt 8 is never called")
         record = self.record()
-        self.assertEqual(record["verified"], {"port": False, "entrance": True, "username": True,
+        self.assertEqual(record["verified"], {"port": True, "entrance": True, "username": True,
                                               "endpoint": True, "password": False})
-        self.assertFalse(record["published"], "the vendor-selected port withholds the access details")
-        self.assertEqual(record["withheld"], ["port"])
-        self.assertNotIn("access", record)
-        self.assertIn("vendor-selected port, not 8083; access details withheld", run.stderr)
+        self.assertTrue(record["published"], "the verified vendor-selected port is published")
+        self.assertEqual(record["access"], VENDOR_ACCESS)
+        self.assertNotIn("withheld", record)
+        self.assertIn("the panel uses its vendor-selected port (bt 8 is not run)", run.stderr)
         self.assertIn("the panel page answers on loopback (https)", run.stderr)
         self.assertIn("the password is set but unconfirmed until a login", run.stderr)
         calls = self.state_text("loopback_calls.txt")
@@ -343,12 +346,12 @@ class AapanelAccessTests(PanelServer):
                 self.assertEqual(self.state_text("loopback_calls.txt"), "", "no probe without a port")
                 self.assertFalse(self.record()["published"])
 
-    def test_the_published_port_still_needs_every_other_check(self):
+    def test_any_verified_port_is_published_as_read_back(self):
         self.reset_storage()
         self.prepare_panel(port="8083\n")
         result = self.hook()
         self.assertEqual(result.returncode, 0, result.stderr)
-        self.assertEqual(self.record()["access"], {"port": 8083, "path": "/aapanel", "username": "aapanel"})
+        self.assertEqual(self.record()["access"], {**VENDOR_ACCESS, "port": 8083})
 
     def test_nul_tainted_fields_are_rejected(self):
         """bash drops NUL bytes when reading, so "/aap<NUL>anel" would read
@@ -601,19 +604,95 @@ adopt_component {PLAN_A} apt {definition} apt-vendor-installer || exit 81""")
             self.assertEqual(result.returncode, 0, result.stderr)
             return json.loads(result.stdout)
 
-        full = record("true", "true", "true", "true")
+        full = record("true", "true", "true", "true", "19025")
         self.assertTrue(full["published"])
-        self.assertEqual(full["access"], {"port": 8083, "path": "/aapanel", "username": "aapanel"})
+        self.assertEqual(full["access"], VENDOR_ACCESS)
         self.assertFalse(full["verified"]["password"], "a page response never verifies the password")
         names = ("port", "entrance", "username", "endpoint")
         for i, name in enumerate(names):
             with self.subTest(withheld=name):
                 flags = ["true"] * 4
                 flags[i] = "false"
-                partial = record(*flags)
+                partial = record(*flags, "19025")
                 self.assertFalse(partial["published"])
                 self.assertNotIn("access", partial)
                 self.assertEqual(partial["withheld"], [name])
+
+    # --- the run summary (saved run report) -------------------------------------
+
+    def attach(self, results):
+        """apply.sh's step that copies the published login into the results."""
+        run = self.bash(f"source {shlex.quote(str(APPLY))}\n{self.gate()}\n"
+                        f"_apply_attach_panel_access {shlex.quote(json.dumps(results))}")
+        self.assertEqual(run.returncode, 0, run.stderr)
+        return json.loads(run.stdout)
+
+    def test_the_vendor_selected_port_reaches_the_run_summary(self):
+        code, result, run = self.run_install()
+        self.assertEqual((code, result["outcome"]), (0, "installed"), run.stderr)
+        other = {"component": "nginx", "outcome": "installed"}
+        attached = self.attach([result, other])
+        self.assertEqual(attached[0]["access"], VENDOR_ACCESS)
+        self.assertEqual(attached[1], other, "only aaPanel's result changes")
+        html = self.html(attached[0])
+        self.assertIn("https://203.0.113.5:19025/aapanel", html)
+        self.assertIn("<code>aapanel</code>", html)
+        self.assert_absent((self.password(), "/vendorEntry1", "vendorusr", "S3cretFromVendor"), run, attached[0])
+
+    def test_failed_verification_withholds_the_login_from_the_summary(self):
+        for mode in ("refuse", "refuse6"):
+            with self.subTest(mode=mode):
+                self.reset_storage()
+                self.prepare_panel()
+                (self.state / "bt_mode").write_text(mode)
+                self.assertEqual(self.hook().returncode, 1)
+                self.assertFalse(self.record()["published"])
+                # Even a result claiming "installed" gets nothing attached.
+                attached = self.attach([{"component": "aapanel", "outcome": "installed"}])
+                self.assertNotIn("access", attached[0])
+
+    def test_a_panel_without_https_is_withheld(self):
+        self.reset_storage()
+        self.prepare_panel()
+        self.panel("data/ssl.pl").unlink()
+        result = self.hook()
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertIn("the panel does not use HTTPS; access details withheld", result.stderr)
+        self.assertEqual((self.record()["published"], self.record()["withheld"]), (False, ["endpoint"]))
+        self.assertNotIn("access", self.attach([{"component": "aapanel", "outcome": "installed"}])[0])
+
+    def test_only_an_installed_result_and_an_intact_record_are_attached(self):
+        self.reset_storage()
+        self.prepare_panel()
+        self.assertEqual(self.hook().returncode, 0)
+        for outcome in ("verified", "adopted", "failed_rolled_back", "undone_all_or_nothing"):
+            with self.subTest(outcome=outcome):
+                self.assertNotIn("access", self.attach([{"component": "aapanel", "outcome": outcome}])[0])
+        good = self.record()
+        tampered = (
+            {**good, "verified": {**good["verified"], "endpoint": False}},
+            {**good, "access": {**VENDOR_ACCESS, "scheme": "http"}},
+            {**good, "access": {**VENDOR_ACCESS, "port": "19025"}},
+            {**good, "access": {**VENDOR_ACCESS, "port": 70000}},
+            {**good, "access": {**VENDOR_ACCESS, "path": "/vendorEntry1"}},
+            {**good, "access": {**VENDOR_ACCESS, "username": "root"}},
+            {**good, "published": False},
+        )
+        installed = [{"component": "aapanel", "outcome": "installed"}]
+        for record in tampered:
+            with self.subTest(record=json.dumps(record)[:60]):
+                self.dssa("aapanel-access.json").write_text(json.dumps(record))
+                self.assertNotIn("access", self.attach(installed)[0])
+        extra = {**good, "access": {**VENDOR_ACCESS, "password": "leaked"}}
+        self.dssa("aapanel-access.json").write_text(json.dumps(extra))
+        self.assertEqual(self.attach(installed)[0]["access"], VENDOR_ACCESS, "extra fields are dropped")
+        self.dssa("aapanel-access.json").write_text(f"{json.dumps(good)}\n{json.dumps(good)}\n")
+        self.assertEqual(self.attach(installed), installed, "multiple JSON records are ignored")
+        self.dssa("aapanel-access.json").unlink()
+        target = self.state / "elsewhere.json"
+        target.write_text(json.dumps(good))
+        self.dssa("aapanel-access.json").symlink_to(target)
+        self.assertNotIn("access", self.attach(installed)[0], "a symlinked record is ignored")
 
     def test_exactly_the_two_approved_entries_are_active_and_8083_is_not_claimed(self):
         result = self.bash("_aapanel_verified_builds")

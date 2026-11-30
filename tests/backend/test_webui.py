@@ -3068,6 +3068,91 @@ class LegacyPlanTests(HttpBase):
         self.assertEqual(response.status, 200)
         self.assertIn("<tr><td>haproxy</td><td>installed</td></tr>", body)
 
+    # --- aaPanel's verified login on the saved report ---------------------------
+
+    PANEL_ACCESS = {"scheme": "https", "port": 19025, "path": "/aapanel", "username": "aapanel"}
+
+    def panel_plan(self):
+        plan = self.full_plan("owned")
+        plan["runnable"] = ["aapanel"]
+        plan["steps"] = [{"component": "aapanel", "action": "INSTALL", "variant_id": "apt-vendor-installer",
+                          "reasons": ["Not installed."]}]
+        return plan
+
+    def panel_owned(self, outcome="installed", access=None, audited=True):
+        plan_id = self.bound_owned()
+        if audited:  # the connection's own audit line (as _add_temporary writes it)
+            with self.config.audit.open("a") as audit:
+                audit.write(json.dumps({"action": "temp_access_created", "target": "tmp1", "user": "alice",
+                                        "host": "203.0.113.5", "connection": "dssa-temp-" + "c" * 16,
+                                        "time": "2026-11-26T03:00:00Z"}) + "\n")
+                # Bob's later connection with the same name, at another address.
+                audit.write(json.dumps({"action": "temp_access_created", "target": "tmp1", "user": "bob",
+                                        "host": "198.51.100.7", "connection": "dssa-temp-" + "b" * 16,
+                                        "time": "2026-11-26T05:00:00Z"}) + "\n")
+        entry = {"component": "aapanel", "outcome": outcome,
+                 "access": self.PANEL_ACCESS if access is None else access,
+                 "password": "SyntheticPanelSecret1"}
+        self.save_summary(plan_id, {"status": "completed", "results": [entry]})
+        return plan_id
+
+    def read_panel(self, cookie):
+        with self.stored(self.panel_plan()), self.offline():
+            return self.request("GET", f"/plans/{self.IDS['owned']}", cookie=cookie)
+
+    def test_the_owner_sees_the_verified_login_after_cleanup(self):
+        self.panel_owned()
+        self.assertNotIn("tmp1", self.app.temporary, "temporary access has ended")
+        response, body = self.read_panel(self.login())
+        self.assertEqual(response.status, 200)
+        self.assertIn("<h3>aaPanel login</h3>", body)
+        self.assertIn("<code>https://203.0.113.5:19025/aapanel</code>", body, "the vendor-selected port")
+        self.assertIn("<dt>Username</dt><dd><code>aapanel</code></dd>", body)
+        self.assertIn("/root/.dssa/aapanel-password", body)
+        self.assertNotIn("SyntheticPanelSecret1", body)
+        self.assertNotIn("198.51.100.7", body, "never another connection's address")
+
+    def test_the_login_is_refused_to_another_user_and_a_replacement_owner(self):
+        self.panel_owned()
+        self.app.users.add("bob", "another long password")
+        bob = self.sign_in("bob", "another long password")
+        response, body = self.read_panel(bob)
+        self.assertEqual(response.status, 404)
+        self.assertNotIn("19025", body)
+        self.app.temporary["tmp1"] = {"owner": "bob", "tag": "dssa-temp-" + "b" * 16, "target_id": "tmp1",
+                                      "host": "198.51.100.7", "entry": {"target_id": "tmp1"}}
+        response, body = self.read_panel(bob)
+        self.assertEqual(response.status, 404)
+        self.assertNotIn("aaPanel login", body)
+        self.assertNotIn("19025", body)
+
+    def test_a_failed_or_tampered_result_shows_no_login(self):
+        cases = (("failed_rolled_back", None), ("verified", None),
+                 ("installed", {**self.PANEL_ACCESS, "scheme": "http"}),
+                 ("installed", {**self.PANEL_ACCESS, "port": 0}),
+                 ("installed", {**self.PANEL_ACCESS, "port": True}),
+                 ("installed", {**self.PANEL_ACCESS, "port": "19025"}),
+                 ("installed", {**self.PANEL_ACCESS, "path": "/<b>x</b>"}),
+                 ("installed", {**self.PANEL_ACCESS, "username": "root"}),
+                 ("installed", "https://evil.example/"))
+        cookie = self.login()
+        for outcome, access in cases:
+            with self.subTest(outcome=outcome, access=str(access)[:40]):
+                self.panel_owned(outcome, access, audited=False)
+                response, body = self.read_panel(cookie)
+                self.assertEqual(response.status, 200)
+                self.assertNotIn("aaPanel login", body)
+                self.assertNotIn("<b>x</b>", body)
+                self.assertNotIn("evil.example", body)
+                (self.config.home / "temporary-plans" / f"{self.IDS['owned']}.json").unlink()
+                self.app.plan_owners.pop(self.IDS["owned"])
+
+    def test_an_unknown_address_shows_a_placeholder(self):
+        self.panel_owned(audited=False)
+        response, body = self.read_panel(self.login())
+        self.assertIn("<code>https://SERVER-ADDRESS:19025/aapanel</code>", body)
+        self.assertIn("Replace SERVER-ADDRESS with the address you connected to.", body)
+
     def test_a_stored_plan_without_any_audit_evidence(self):
         self.config.audit.write_text("")
         app = App(self.config)
