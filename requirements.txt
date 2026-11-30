@@ -1,3 +1,6 @@
-# DSSA uses only the Python standard library.
-# paramiko and its dependencies were removed in 4.34: Python never opens SSH;
-# the Bash backend (backend/linux/bin/dssa-run.sh) owns all connections.
+# DSSA uses the Python standard library, plus one audited crypto package for
+# the web UI's owner-only Secret Share links (AES-256-GCM and RSA-OAEP have
+# no standard-library implementation). paramiko and its dependencies were
+# removed in 4.34: Python never opens SSH; the Bash backend
+# (backend/linux/bin/dssa-run.sh) owns all connections.
+cryptography>=42

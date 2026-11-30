@@ -2713,6 +2713,27 @@ class TemporaryServerTests(HttpBase):
         last = [json.loads(l) for l in self.config.audit.read_text().splitlines() if "_start_failed" in l][-1]
         self.assertEqual((last["launched"], last["stopped"]), (True, False))
 
+    def start_fails_and_retires(self, case):
+        jobs = __import__("bridge.webui.jobs", fromlist=["Jobs"])
+        stack, plan = self.action_setup()
+        with stack:
+            self.patches(stack, plan)
+            retire = stack.enter_context(mock.patch.object(self.app.shares, "retire"))
+            if case == "start":
+                self.app.jobs = mock.Mock(start=mock.Mock(side_effect=jobs.JobStartError("no pty")),
+                                          recent=lambda limit=20: [])
+            else:
+                stack.enter_context(mock.patch("bridge.webui.app.Job", side_effect=RuntimeError("no job")))
+            with self.assertRaises(ApprovalError):
+                self.app.start_apply("alice", self.APID)
+        retire.assert_called_once_with(self.APID)
+
+    def test_a_run_that_cannot_start_retires_its_share_key(self):
+        self.start_fails_and_retires("start")
+
+    def test_a_run_that_cannot_be_prepared_retires_its_share_key(self):
+        self.start_fails_and_retires("prepare")
+
     def test_preflight_uses_the_captured_connection(self):
         self.connect(self.login())
         action = SimpleNamespace(host="203.0.113.5", access={"known_hosts": "/captured/known_hosts"})
@@ -3152,6 +3173,127 @@ class LegacyPlanTests(HttpBase):
         response, body = self.read_panel(self.login())
         self.assertIn("<code>https://SERVER-ADDRESS:19025/aapanel</code>", body)
         self.assertIn("Replace SERVER-ADDRESS with the address you connected to.", body)
+
+    # --- the owner's Secret Share link on the saved report ----------------------
+
+    LINK = "https://secret.vivekshyamm.com/#v1." + "I" * 43 + "." + "K" * 43
+
+    def share_record(self, **fields):
+        folder = self.app.shares.root / self.IDS["owned"]
+        folder.mkdir(parents=True, exist_ok=True)
+        record = {"plan_id": self.IDS["owned"], "owner": "alice", "connection": "dssa-temp-" + "c" * 16,
+                  "target": "tmp1", **fields}
+        (folder / "record.json").write_text(json.dumps(record))
+
+    def test_the_owner_sees_the_share_link_after_cleanup(self):
+        self.panel_owned()
+        self.share_record(state="ready", link=self.LINK, expires_at=1_900_000_000_000, revoke_token="R" * 43)
+        response, body = self.read_panel(self.login())
+        self.assertEqual(response.status, 200)
+        self.assertIn(f'value="{self.LINK}"', body)
+        self.assertIn("Up to 10 reveals until 2030-03-17", body)
+        self.assertIn("/root/.dssa/aapanel-password", body, "the root-only fallback stays")
+        self.assertNotIn("R" * 43, body, "the revoke token is not shown")
+        artifacts = self.config.audit.read_text() + "".join(
+            p.read_text() for p in (self.state / "developer-server-setup-assistant/runs").rglob("*") if p.is_file())
+        self.assertNotIn(self.LINK, artifacts)
+        self.assertNotIn("K" * 43, artifacts)
+
+    def test_the_share_link_is_refused_to_others(self):
+        self.panel_owned()
+        self.share_record(state="ready", link=self.LINK, expires_at=1_900_000_000_000)
+        self.app.users.add("bob", "another long password")
+        bob = self.sign_in("bob", "another long password")
+        with mock.patch.object(self.app.shares, "for_owner", wraps=self.app.shares.for_owner) as reader:
+            response, body = self.read_panel(bob)
+            self.app.temporary["tmp1"] = {"owner": "bob", "tag": "dssa-temp-" + "b" * 16, "target_id": "tmp1",
+                                          "host": "198.51.100.7", "entry": {"target_id": "tmp1"}}
+            again, body2 = self.read_panel(bob)
+        self.assertEqual((response.status, again.status), (404, 404))
+        reader.assert_not_called()  # authorized before the record is read
+        self.assertNotIn("K" * 43, body + body2)
+        self.assertIsNone(self.app.shares.for_owner(self.IDS["owned"], "bob"))
+
+    def test_a_failed_or_missing_share_explains_and_keeps_the_fallback(self):
+        cookie = self.login()
+        self.panel_owned()
+        for fields, text in (({"state": "failed", "reason": "tls"},
+                              "HTTPS certificate could not be verified."),
+                             ({"state": "failed", "reason": "<script>"}, "No password link was created."),
+                             ({"state": "pending"}, "No password link was created."),
+                             ({"state": "ready", "link": "https://evil.example/#x", "expires_at": 1},
+                              "No password link was created.")):
+            with self.subTest(fields=fields):
+                self.share_record(**fields)
+                response, body = self.read_panel(cookie)
+                self.assertEqual(response.status, 200)
+                self.assertIn(text, body)
+                self.assertIn("/root/.dssa/aapanel-password", body)
+                self.assertNotIn("<script>", body)
+                self.assertNotIn("evil.example", body)
+
+    def test_a_malformed_stored_expiry_never_shows_the_link_or_breaks_the_page(self):
+        cookie = self.login()
+        self.panel_owned()
+        for expires in (10 ** 20, -1, 0, True, "1900000000000", 1.9e12, None, 2 ** 63):
+            with self.subTest(expires=expires):
+                self.share_record(state="ready", link=self.LINK, expires_at=expires)
+                response, body = self.read_panel(cookie)
+                self.assertEqual(response.status, 200)
+                self.assertNotIn(self.LINK, body)
+                self.assertIn("No password link was created.", body)
+
+    def test_a_run_that_returns_no_envelope_retires_the_key(self):
+        plan_id = self.bound_owned()
+        public = self.app.shares.prepare(plan_id, "alice", "dssa-temp-" + "c" * 16, "tmp1")
+        for job in (SimpleNamespace(outcome=None, code=0),
+                    SimpleNamespace(outcome=SimpleNamespace(private={}), code=3)):
+            with self.subTest(job=job):
+                self.assertIsNone(self.app.start_share("alice", plan_id, "tmp1", job))
+        self.assertFalse(public.exists())
+        self.assertFalse((public.parent / "key.pem").exists())
+        record = self.app.shares.for_owner(plan_id, "alice")
+        self.assertEqual((record["state"], record["reason"]), ("failed", "not_delivered"))
+
+    def test_apply_prepares_a_key_only_for_the_owners_aapanel_plan(self):
+        plan_id = self.bound_owned()
+        tag = "dssa-temp-" + "c" * 16
+        action = SimpleNamespace(tag=tag, target="tmp1", env={"A": "1"})
+        env = self.app.share_env("alice", plan_id, {"runnable": ["aapanel"]}, action)
+        public = Path(env["DSSA_SHARE_PUBKEY_FILE"])
+        self.assertTrue(public.read_text().startswith("-----BEGIN PUBLIC KEY-----"))
+        self.assertEqual(env["A"], "1")
+        for user, plan, act in (("bob", {"runnable": ["aapanel"]}, action),
+                                ("alice", {"runnable": ["nginx"]}, action),
+                                ("alice", {"runnable": ["aapanel"]}, SimpleNamespace(tag=None, target="tmp1", env={})),
+                                ("alice", {"runnable": ["aapanel"]},
+                                 SimpleNamespace(tag="dssa-temp-" + "d" * 16, target="tmp1", env={}))):
+            with self.subTest(user=user, plan=plan, tag=act.tag):
+                self.assertNotIn("DSSA_SHARE_PUBKEY_FILE", self.app.share_env(user, plan_id, plan, act))
+        with mock.patch.object(self.app.shares, "prepare", side_effect=OSError("disk full")):
+            self.assertEqual(self.app.share_env("alice", plan_id, {"runnable": ["aapanel"]}, action), {"A": "1"},
+                             "a key problem never blocks the install")
+
+    def test_the_share_is_made_once_in_the_background_and_audited_without_the_link(self):
+        plan_id = self.bound_owned()
+        calls, done = [], threading.Event()
+
+        def complete(pid, blob):
+            calls.append((pid, blob))
+            done.set()
+            return "ready"
+
+        outcome = SimpleNamespace(private={"aapanel-secret.enc": b"sealed"})
+        job = SimpleNamespace(outcome=outcome, code=0)
+        with mock.patch.object(self.app.shares, "complete", side_effect=complete):
+            thread = self.app.start_share("alice", plan_id, "tmp1", job)
+            thread.join(5)
+            self.assertIsNone(self.app.start_share("alice", plan_id, "tmp1", job), "taken once")
+        self.assertEqual(calls, [(plan_id, b"sealed")])
+        self.assertEqual(outcome.private, {}, "the sealed password leaves memory")
+        audit = [json.loads(l) for l in self.config.audit.read_text().splitlines() if '"secret_share"' in l]
+        self.assertEqual([(a["plan_id"], a["state"]) for a in audit], [(plan_id, "ready")])
+        self.assertNotIn("link", audit[0])
 
     def test_a_stored_plan_without_any_audit_evidence(self):
         self.config.audit.write_text("")

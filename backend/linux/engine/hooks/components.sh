@@ -126,6 +126,7 @@ DSSA_AAPANEL_USER=aapanel
 DSSA_AAPANEL_ENTRANCE=/aapanel
 DSSA_AAPANEL_READY_DEADLINE=60  # seconds to wait for the loopback page
 DSSA_AAPANEL_READY_INTERVAL=2
+DSSA_SHARE_SEAL_TIMEOUT=30      # seconds openssl may take to seal the password
 DSSA_AAPANEL_UA='Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/130.0 Safari/537.36'
 # The exact text that identifies aaPanel's own page (case-sensitive),
 # observed on both lab builds (Ubuntu 24.04 and AlmaLinux 10.3, aaPanel
@@ -428,4 +429,36 @@ aapanel_published_access() {
         | select(type == "object" and .scheme == "https" and .path == $e and .username == $u
                  and (.port | type == "number" and . == floor and . >= 1 and . <= 65535))
         | {scheme, port, path, username}' "$rec" 2>/dev/null || true
+}
+
+# aapanel_seal_password PUBLIC_KEY_PEM OUT: encrypt the root-only password
+# to the web UI's one-use public key (RSA-OAEP-SHA256) for the owner's Secret
+# Share link. The password reaches openssl only on stdin; tracing is off.
+# Never fails the run: without openssl or on any error the root-only file
+# stays the only copy.
+aapanel_seal_password() {
+    local -
+    set +x
+    local pub="$1" out="$2" file="${DSSA_ROOT:-}/root/.dssa/aapanel-password" keyfile tmp
+    [[ -n "$pub" ]] || return 0
+    command -v openssl >/dev/null 2>&1 && command -v timeout >/dev/null 2>&1 ||
+        { echo "aapanel: openssl or timeout is missing; no Secret Share link (the password stays in the root-only file)" >&2; return 0; }
+    _aapanel_safe_secret "$file" ||
+        { echo "aapanel: the stored password file is unsafe; no Secret Share link" >&2; return 0; }
+    rm -f -- "$out"
+    keyfile="$(umask 077 && mktemp -- "$out.key.XXXXXX")" || return 0
+    tmp="$(umask 077 && mktemp -- "$out.XXXXXX")" || { rm -f -- "$keyfile"; return 0; }
+    printf '%s\n' "$pub" > "$keyfile"
+    # Bounded: a stalled openssl is stopped, and the run carries on.
+    if tr -d '\r\n' < "$file" | timeout -k 5 "$DSSA_SHARE_SEAL_TIMEOUT" openssl pkeyutl -encrypt -pubin -inkey "$keyfile" \
+            -pkeyopt rsa_padding_mode:oaep -pkeyopt rsa_oaep_md:sha256 -pkeyopt rsa_mgf1_md:sha256 \
+            -out "$tmp" >/dev/null 2>&1 && [[ -s "$tmp" ]]; then
+        mv -f -T -- "$tmp" "$out"
+        echo "aapanel: the password was encrypted for the owner's Secret Share link" >&2
+    else
+        rm -f -- "$tmp"
+        echo "aapanel: could not encrypt the password for Secret Share; the root-only file stays the fallback" >&2
+    fi
+    rm -f -- "$keyfile"
+    return 0
 }

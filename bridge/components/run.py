@@ -30,6 +30,10 @@ RUN_FILES = frozenset({
     "summary.json", "resume.json", "run.log",
     "journal.jsonl", "result.json", "snapshot.json",
 })
+# Returned encrypted to a one-use key held privately by the web UI: kept in
+# memory only, never saved with the run files or shown (secret_share.py).
+PRIVATE_FILES = frozenset({"aapanel-secret.enc"})
+MAX_PRIVATE_BYTES = 4096
 STATUSES = frozenset({"finished", "running", "interrupted", "none"})
 MAX_FILE_BYTES = 32 * 1024 * 1024
 MARKER = b"DSSA_"
@@ -116,6 +120,7 @@ class MarkerFilter:
     def __init__(self, out):
         self.out = out
         self.files = {}
+        self.private = {}
         self.status = None
         self.exit_code = None
         self._line_start = True
@@ -175,6 +180,13 @@ class MarkerFilter:
             if len(data) > MAX_FILE_BYTES:
                 raise RunError(f"Result file too large: {parts[1]}")
             self.files[parts[1]] = data
+        elif kind == "DSSA_FILE" and len(parts) == 3 and parts[1] in PRIVATE_FILES:
+            try:
+                data = base64.b64decode(parts[2], validate=True)
+            except (binascii.Error, ValueError):
+                return  # dropped, never shown
+            if len(data) <= MAX_PRIVATE_BYTES:
+                self.private[parts[1]] = data
         elif kind == "DSSA_STATUS" and len(parts) == 2 and parts[1] in STATUSES:
             self.status = parts[1]
         elif kind == "DSSA_EXIT" and len(parts) == 2 and parts[1].isdigit():
@@ -299,6 +311,7 @@ class RunOutcome:
         self.exit_code = marker.exit_code
         self.directory = directory
         self.files = sorted(marker.files)
+        self.private = dict(getattr(marker, "private", {}))
         summary = marker.files.get("summary.json") or marker.files.get("resume.json")
         self.summary = json.loads(summary) if summary else None
 

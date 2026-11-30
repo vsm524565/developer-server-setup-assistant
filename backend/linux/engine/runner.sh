@@ -23,6 +23,11 @@
 
 _runner_dir() { printf '%s/runs/%s' "$(_tx_state_dir)" "$1"; }
 
+# aaPanel's sealed password for the web UI's Secret Share link: kept outside
+# the retained run folder and emitted once, by the initial Apply only, then
+# removed (Report and Resume never return it).
+_runner_envelope() { printf '%s/envelopes/%s.enc' "$(_tx_state_dir)" "$1"; }
+
 _runner_emit() {
     # Usage: _runner_emit NAME FILE   (missing files are skipped)
     [[ -f "$2" && ! -L "$2" ]] || return 0
@@ -54,6 +59,13 @@ _runner_retention() {
     done < <(find "$root" -mindepth 1 -maxdepth 1 -type d -mtime +"$DSSA_TX_RETENTION_DAYS" 2>/dev/null)
 }
 
+# An envelope an interrupted Apply never delivered (its key is retired on the
+# web UI side, so it can no longer be opened): removed after a day.
+_runner_envelope_retention() {
+    find "$(_tx_state_dir)/envelopes" -mindepth 1 -maxdepth 1 -type f -name '*.enc' \
+        -mmin +1440 -delete 2>/dev/null || true
+}
+
 # Usage: runner_start PLAN_ID BUNDLE_PATH [PLAN_JSON DEFINITIONS_JSON]
 # BUNDLE_PATH is this bundle's root-owned copy; it is moved into the run
 # folder and run again there with the "run" argument. The plan and
@@ -71,6 +83,7 @@ runner_start() {
     state="$(_tx_state_dir)"
     mkdir -p -- "$state/runs" && chmod 711 -- "$state" && chmod 700 -- "$state/runs" || return 2
     _runner_retention
+    _runner_envelope_retention
 
     run="$(_runner_dir "$plan_id")"
     mkdir -m 700 -- "$run" 2>/dev/null || {
@@ -91,6 +104,9 @@ runner_start() {
     # tail may stop before the last lines are read; nothing is lost, the
     # whole log travels back below.
     _runner_emit_all "$plan_id"
+    # One shot: the sealed password goes back with this Apply only.
+    _runner_emit aapanel-secret.enc "$(_runner_envelope "$plan_id")"
+    rm -f -- "$(_runner_envelope "$plan_id")"
     # No summary means the run process died before finishing (for
     # example killed): its transaction is unfinished, not complete.
     if [[ -f "$run/summary.json" ]]; then
@@ -120,6 +136,18 @@ runner_run() {
     (umask 077 && jq . <<< "$summary" > "$run/summary.json.tmp") &&
         mv -f -- "$run/summary.json.tmp" "$run/summary.json"
     sync -- "$run/summary.json" 2>/dev/null || true
+    # aaPanel's verified login was published: encrypt its password for the
+    # owner's Secret Share link. Any failure keeps the root-only file only.
+    if [[ -n "${DSSA_SHARE_PUBKEY:-}" ]] && declare -F aapanel_seal_password >/dev/null &&
+       jq -e 'any(.results[]?; .component == "aapanel" and .outcome == "installed" and (.access | type == "object"))' \
+           <<< "$summary" >/dev/null 2>&1; then
+        local envelope
+        envelope="$(_runner_envelope "$plan_id")"
+        if (umask 077 && mkdir -p -- "${envelope%/*}") && chmod 700 -- "${envelope%/*}" &&
+           [[ -d "${envelope%/*}" && ! -L "${envelope%/*}" ]]; then
+            aapanel_seal_password "$DSSA_SHARE_PUBKEY" "$envelope" || true
+        fi
+    fi
     return "$rc"
 }
 

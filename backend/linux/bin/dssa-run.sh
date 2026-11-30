@@ -412,9 +412,22 @@ cmd_apply() {
         templates="$(jq -c --arg id "$tid" --arg c "$content" '. + [{id: $id, content: $c}]' <<< "$templates")"
     done < <(jq -r '(.templates // {}) | keys[]' <<< "$plan")
 
+    # Owner-only Secret Share (web UI): a one-use public key, not a secret.
+    local share_pubkey=""
+    if [[ -n "${DSSA_SHARE_PUBKEY_FILE:-}" ]]; then
+        if [[ -f "$DSSA_SHARE_PUBKEY_FILE" && ! -L "$DSSA_SHARE_PUBKEY_FILE" ]] &&
+           (( $(stat -c %s -- "$DSSA_SHARE_PUBKEY_FILE") <= 4096 )); then
+            share_pubkey="$(cat -- "$DSSA_SHARE_PUBKEY_FILE")"
+        fi
+        [[ "$(head -n 1 <<< "$share_pubkey")" == "-----BEGIN PUBLIC KEY-----" &&
+           "$(tail -n 1 <<< "$share_pubkey")" == "-----END PUBLIC KEY-----" ]] &&
+            ! sed '1d;$d' <<< "$share_pubkey" | grep -q '[^A-Za-z0-9+/=]' ||
+            die 2 "The Secret Share public key is not a valid key file. Nothing was run."
+    fi
     {
         engine_bundle
         printf 'DSSA_PLAN_ID=%q\n' "$plan_id"
+        printf 'DSSA_SHARE_PUBKEY=%q\n' "$share_pubkey"
         printf 'DSSA_PLAN=%q\n' "$plan"
         printf 'DSSA_DEFINITIONS=%q\n' "$definitions"
         printf 'DSSA_TEMPLATES=%q\n' "$templates"

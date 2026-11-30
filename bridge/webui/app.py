@@ -44,6 +44,7 @@ from bridge.components.risk import risky_steps
 from bridge.webui import enrol as enrolment
 from bridge.webui.auth import AuthError, Sessions, Users
 from bridge.webui import pending_cleanup_view as cleanup_view
+from bridge.webui import secret_share
 from bridge.webui.jobs import Job, Jobs, JobStartError
 
 COOKIE = "dssa_session"
@@ -110,6 +111,8 @@ class App:
         # target -> meta of a connection whose removal a restart interrupted
         # (round 9): not active, retried by the sweep, its name still taken.
         self.cleanup_pending = {}
+        # Owner-only Secret Share links for aaPanel (private, owner-scoped).
+        self.shares = secret_share.ShareStore(config.home / "secret-shares")
         self.lock = threading.Lock()
         self.load_temporary()
         self.load_plan_owners()
@@ -1225,6 +1228,52 @@ class App:
                                 f"({error}). The approval is recorded and has not been used.") from None
         return record
 
+    def share_env(self, user, plan_id, plan, action):
+        """The run's environment, with a one-use Secret Share public key when
+        this temporary plan installs aaPanel for its recorded owner. Any
+        problem here only means no link: the root-only file stays."""
+
+        owner = self.plan_owners.get(plan_id) or {}
+        if (action.tag is None or "aapanel" not in plan.get("runnable", [])
+                or owner.get("owner") != user or owner.get("connection") != action.tag):
+            return action.env
+        try:
+            public = self.shares.prepare(plan_id, user, action.tag, action.target)
+        except Exception:  # never block the install over the share
+            public = None
+        return dict(action.env, DSSA_SHARE_PUBKEY_FILE=str(public)) if public else action.env
+
+    def retire_share(self, plan_id):
+        try:
+            self.shares.retire(plan_id)
+        except Exception:
+            pass
+
+    def start_share(self, user, plan_id, target, job):
+        """After the run: make the share in the background, so temporary-key
+        cleanup is never delayed. The encrypted password leaves memory."""
+
+        outcome = getattr(job, "outcome", None)
+        private = getattr(outcome, "private", None) or {}
+        blob = private.pop(secret_share.PRIVATE_FILE, None)
+        if blob is None:
+            self.retire_share(plan_id)  # nothing came back: the key is retired
+            return None
+
+        def share():
+            try:
+                state = self.shares.complete(plan_id, blob)
+            except Exception:
+                state = "failed"
+            try:
+                self.audit(user, "secret_share", plan_id=plan_id, target=target, state=state)
+            except OSError:
+                pass
+
+        thread = threading.Thread(target=share, daemon=True)
+        thread.start()
+        return thread
+
     def start_apply(self, user, plan_id, on_finish=None):
         """Like main.step_apply: log in first, then use the approval, then run."""
 
@@ -1259,6 +1308,7 @@ class App:
                         path = default_state_dir() / "approvals" / plan_id / "plan.json"
                         plan_bytes = path.read_bytes()
                     digest = "sha256:" + hashlib.sha256(plan_bytes).hexdigest()
+                    env = self.share_env(user, plan_id, plan, action) if kind == "apply" else action.env
                     if action.tag is not None:
                         # Item 2: a successful run ends temporary access; after a failure it
                         # stays (until the window ends) so Report and Resume rollback still work.
@@ -1267,20 +1317,26 @@ class App:
                         def on_finish(job, then=then):
                             if then:
                                 then(job)
+                            try:
+                                self.start_share(user, plan_id, target, job)
+                            except Exception:  # never in the way of key cleanup
+                                pass
                             if job.code == 0:
                                 threading.Thread(target=self.end_temporary,
                                                  args=(user, target, "run finished", action.tag),
                                                  daemon=True).start()
                     job = Job("apply", ["bash", str(run.RUN_SCRIPT), "apply", target, str(path), digest],
-                              action.env, plan_id, target, user, on_finish)
+                              env, plan_id, target, user, on_finish)
                     # No audit line, no run: a failure here starts nothing.
                     self.audit(user, "apply", plan_id=plan_id, target=target, job=job.id)
                 except Exception as error:
+                    self.retire_share(plan_id)
                     raise self.start_failed(user, kind, plan_id, target, job and job.id, error, used,
                                             False, "preparing the run") from None
                 try:
                     return self.jobs.start(job)
                 except JobStartError as error:
+                    self.retire_share(plan_id)
                     # The job is finished (exit 127), so it blocks no cleanup.
                     # A consumed approval stays used: single use is kept.
                     raise self.start_failed(user, kind, plan_id, target, job.id, error, used,
@@ -1542,7 +1598,32 @@ SAVED_AT_RE = re.compile(r"^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}Z$")
 SAVED_SUMMARY_LIMIT = 1 << 20
 
 
-def aapanel_access_html(entry, host):
+def share_html(share):
+    """The owner's Secret Share link, or why there is none (fixed texts)."""
+
+    fallback = ('The password is also stored root-only in <code>/root/.dssa/aapanel-password</code> '
+                'on the server.')
+    if not isinstance(share, dict):
+        return f'<p>{fallback}</p>'
+    state = share.get("state")
+    link, expires = share.get("link"), share.get("expires_at")
+    when = None
+    if secret_share.valid_expiry(expires):
+        try:
+            when = time.strftime("%Y-%m-%d %H:%M UTC", time.gmtime(expires // 1000))
+        except (OverflowError, OSError, ValueError):
+            when = None
+    if state == "ready" and isinstance(link, str) and secret_share.LINK_RE.fullmatch(link) and when:
+        return (f'<div class="secret-share"><p><b>Password link</b> (Secret Share, only for you): '
+                f'<input readonly value="{esc(link)}" aria-label="Secret Share password link"></p>'
+                f'<p>Up to {secret_share.REVEAL_LIMIT} reveals until {esc(when)}. Anyone with this link can '
+                f'read the password, so share it only with the person who needs it.</p><p>{fallback}</p></div>')
+    reason = secret_share.FAILURES.get(share.get("reason")) if state == "failed" else None
+    why = reason or "No password link was created."
+    return f'<p>{esc(why)} {fallback}</p>'
+
+
+def aapanel_access_html(entry, host, share=None):
     """aaPanel's verified HTTPS login from a saved result: shown only when
     the panel was installed by that run and every field is exactly what
     DSSA sets (vendor-selected port, /aapanel, user aapanel). Never the
@@ -1561,11 +1642,10 @@ def aapanel_access_html(entry, host):
             f'<div><dt>URL</dt><dd><code>https://{esc(address)}:{port}/aapanel</code></dd></div>'
             f'<div><dt>Username</dt><dd><code>aapanel</code></dd></div></dl>'
             f'<p>Verified on the server after install (entrance, username and HTTPS page).{esc(note)} '
-            f'The password is not shown here: it is stored root-only in '
-            f'<code>/root/.dssa/aapanel-password</code> on the server.</p></div>')
+            f'The password itself is never shown on this page.</p>{share_html(share)}</div>')
 
 
-def saved_run_report(plan_id, plan, host=None):
+def saved_run_report(plan_id, plan, host=None, share=None):
     """The Saved run report for an authorized reader of a historical plan:
     read from this machine only (no SSH, no job). Only known statuses and
     outcomes, for components in the plan, are shown; anything else is
@@ -1600,7 +1680,7 @@ def saved_run_report(plan_id, plan, host=None):
         outcome = outcome if isinstance(outcome, str) and outcome in SAVED_OUTCOMES else "unrecognised"
         rows.append(f'<tr><td>{esc(component)}</td><td>{esc(outcome)}</td></tr>')
         if component == "aapanel":
-            extras.append(aapanel_access_html(entry, host))
+            extras.append(aapanel_access_html(entry, host, share))
     finished = (f' · finished {esc(at)}' if isinstance(at, str) and SAVED_AT_RE.fullmatch(at) else "")
     table = (f'<table><tr><th>Component</th><th>Outcome</th></tr>{"".join(rows)}</table>' if rows
              else '<p>No component results were saved.</p>')
@@ -2067,7 +2147,9 @@ class Handler(BaseHTTPRequestHandler):
         target = plan["target"]["target_id"]
         legacy = self.app.plan_owners[plan_id]["connection"] is None
         # Authorized by plan_page (recorded owner) before this reads anything.
-        body = plan_summary(plan) + saved_run_report(plan_id, plan, self.app.connection_host(plan_id))
+        # Offline: the owner's private Secret Share record, if one exists.
+        share = self.app.shares.for_owner(plan_id, session["user"])
+        body = plan_summary(plan) + saved_run_report(plan_id, plan, self.app.connection_host(plan_id), share)
         body += (f'<p class="notice" role="status">This plan was made on an earlier temporary connection to '
                  f'<b>{esc(target)}</b>{" before ownership was recorded" if legacy else ", which has ended"}. '
                  f'You can read it and its saved run report here, but it cannot be approved, applied, '
