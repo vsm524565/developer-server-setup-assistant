@@ -3,4 +3,4 @@
 # no standard-library implementation). paramiko and its dependencies were
 # removed in 4.34: Python never opens SSH; the Bash backend
 # (backend/linux/bin/dssa-run.sh) owns all connections.
-cryptography>=42
+cryptography>=41  # 41.0.7 is Ubuntu 24.04's python3-cryptography
