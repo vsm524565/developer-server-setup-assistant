@@ -106,7 +106,7 @@
     },
     {
       "variant_id": "ubuntu24-vendor",
-      "support": "draft",
+      "support": "supported",
       "platform": {
         "package_manager": "apt",
         "os": [
@@ -204,7 +204,7 @@
     },
     {
       "variant_id": "debian13-vendor",
-      "support": "draft",
+      "support": "supported",
       "platform": {
         "package_manager": "apt",
         "os": [

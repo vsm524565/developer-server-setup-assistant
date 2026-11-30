@@ -8,7 +8,7 @@
   "variants": [
     {
       "variant_id": "apt-ubuntu",
-      "support": "draft",
+      "support": "supported",
       "platform": {
         "package_manager": "apt",
         "os": [
@@ -16,7 +16,88 @@
             "id": "ubuntu",
             "versions": [
               "22.04",
-              "24.04",
+              "24.04"
+            ]
+          }
+        ]
+      },
+      "detection": {
+        "packages_all": [
+          "mysql-server"
+        ]
+      },
+      "conflicts": {
+        "packages": [
+          "mariadb-server"
+        ],
+        "paths": [
+          "/var/lib/mysql"
+        ],
+        "tcp_ports": [
+          3306
+        ],
+        "panels": "any"
+      },
+      "steps": [
+        {
+          "type": "package_metadata_refresh"
+        },
+        {
+          "type": "packages_install",
+          "role": "main",
+          "packages": [
+            "mysql-server"
+          ]
+        },
+        {
+          "type": "service_enable",
+          "unit": "mysql.service"
+        },
+        {
+          "type": "service_start",
+          "unit": "mysql.service"
+        }
+      ],
+      "verification": [
+        {
+          "type": "packages_installed",
+          "packages": [
+            "mysql-server"
+          ]
+        },
+        {
+          "type": "service_active",
+          "unit": "mysql.service"
+        },
+        {
+          "type": "tcp_listening",
+          "port": 3306
+        },
+        {
+          "type": "executable",
+          "name": "mysql",
+          "version_args": [
+            "--version"
+          ],
+          "version_pattern": "^mysql +Ver [0-9]+"
+        }
+      ],
+      "rollback": {
+        "created_paths": [
+          "/var/lib/mysql",
+          "/etc/mysql"
+        ]
+      }
+    },
+    {
+      "variant_id": "apt-ubuntu26",
+      "support": "draft",
+      "platform": {
+        "package_manager": "apt",
+        "os": [
+          {
+            "id": "ubuntu",
+            "versions": [
               "26.04"
             ]
           }

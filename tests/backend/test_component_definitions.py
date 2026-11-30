@@ -111,8 +111,13 @@ class RepositoryDefinitionTests(unittest.TestCase):
         self.assertEqual(support["docker"], {"supported"})
         self.assertEqual(support["docker_compose"], {"supported"})
         self.assertEqual(support["nginx"], {"draft"})
-        # Every components-phase definition stays draft until its lab run.
-        for component in set(support) - {"git", "docker", "docker_compose"}:
+        # Batch 1 web UI beta promotions (2026-11-30): exact releases only;
+        # each keeps at least one draft variant for untested releases.
+        partial = {"caddy", "mongodb", "mysql", "openlitespeed", "php82", "php83", "php84"}
+        for component in partial:
+            self.assertEqual(support[component], {"supported", "draft"}, component)
+        # Every other components-phase definition stays draft until its lab run.
+        for component in set(support) - {"git", "docker", "docker_compose"} - partial:
             self.assertEqual(support[component], {"draft"}, component)
 
     def test_git_and_nginx_match_on_package_manager_only(self):

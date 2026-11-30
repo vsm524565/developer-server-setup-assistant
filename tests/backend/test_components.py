@@ -159,13 +159,18 @@ printf '%s\\n' "$r"; exit $rc""")
 class PlanTests(ComponentServer):
 
     def test_every_new_component_plans_install_on_a_clean_server(self):
+        # Batch 1 web UI beta promotions on Ubuntu 24.04 (2026-11-30).
+        supported = {("apt", "caddy"), ("apt", "mongodb"), ("apt", "php83"), ("apt", "mysql")}
         for manager, os_id, version in (("apt", "ubuntu", "24.04"), ("dnf", "almalinux", "10.0")):
             self.os(os_id, version)
             for component in NEW:
                 with self.subTest(manager=manager, component=component):
                     entry = self.plan(component, manager)
                     self.assertEqual(entry["decision"], "INSTALL", entry["reasons"])
-                    self.assertEqual(entry["action"], "REVIEW", "draft until the lab run")
+                    if (manager, component) in supported:
+                        self.assertEqual((entry["support"], entry["action"]), ("supported", "INSTALL"))
+                    else:
+                        self.assertEqual(entry["action"], "REVIEW", "draft until the lab run")
 
     def test_conflicts(self):
         self.write("packages.json", {"base-files": "1.0", "systemd-timesyncd": "1.0", "mysql-server": "8.0"})
