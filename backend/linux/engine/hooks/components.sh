@@ -129,8 +129,7 @@ DSSA_AAPANEL_READY_INTERVAL=2
 DSSA_SHARE_SEAL_TIMEOUT=30      # seconds openssl may take to seal the password
 DSSA_AAPANEL_UA='Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/130.0 Safari/537.36'
 # The exact text that identifies aaPanel's own page (case-sensitive),
-# observed on both lab builds (Ubuntu 24.04 and AlmaLinux 10.3, aaPanel
-# 8.0.8). Empty refuses the run before any change.
+# observed on every verified lab build (aaPanel 8.0.8). Empty refuses the run before any change.
 DSSA_AAPANEL_PAGE_MARKER='<title>aaPanel Linux panel</title>'
 
 # Verified builds, one per line:
@@ -138,12 +137,19 @@ DSSA_AAPANEL_PAGE_MARKER='<title>aaPanel Linux panel</title>'
 # <version> must equal VERSION_ID exactly (an untested minor release never
 # matches); <ops> is a comma list from 5,6,28 (8 is never run here).
 # aaPanel 8.0.8 (see the interface document). Both active since 2026-11-28
-# (Vivek's approval for each). AlmaLinux 10.3 plans also disclose the
-# installer's SELinux and firewalld changes, accepted at approval.
+# (Vivek's approval for each). Ubuntu 22.04 and 26.04, Debian 13 and
+# Rocky 10.2 active since 2026-11-30 (Vivek's approval, after the adapter
+# passed on each with the same aaPanel 8.0.8 hashes). AlmaLinux and Rocky
+# plans also disclose the installer's SELinux and firewalld changes,
+# accepted at approval.
 _aapanel_verified_builds() {
     printf '%s\n' \
         "ubuntu 24.04 b38f62e70ee7a2ae2c1e0cb902af9f5f92c191223bece0594bf848bdc500b50e 23aefe9cfd041305c5a3b9c7caf3641ffc7d7012b5216c309a64e2280fc2acc1 5,6,28" \
-        "almalinux 10.3 b38f62e70ee7a2ae2c1e0cb902af9f5f92c191223bece0594bf848bdc500b50e 23aefe9cfd041305c5a3b9c7caf3641ffc7d7012b5216c309a64e2280fc2acc1 5,6,28"
+        "almalinux 10.3 b38f62e70ee7a2ae2c1e0cb902af9f5f92c191223bece0594bf848bdc500b50e 23aefe9cfd041305c5a3b9c7caf3641ffc7d7012b5216c309a64e2280fc2acc1 5,6,28" \
+        "ubuntu 22.04 b38f62e70ee7a2ae2c1e0cb902af9f5f92c191223bece0594bf848bdc500b50e 23aefe9cfd041305c5a3b9c7caf3641ffc7d7012b5216c309a64e2280fc2acc1 5,6,28" \
+        "ubuntu 26.04 b38f62e70ee7a2ae2c1e0cb902af9f5f92c191223bece0594bf848bdc500b50e 23aefe9cfd041305c5a3b9c7caf3641ffc7d7012b5216c309a64e2280fc2acc1 5,6,28" \
+        "debian 13 b38f62e70ee7a2ae2c1e0cb902af9f5f92c191223bece0594bf848bdc500b50e 23aefe9cfd041305c5a3b9c7caf3641ffc7d7012b5216c309a64e2280fc2acc1 5,6,28" \
+        "rocky 10.2 b38f62e70ee7a2ae2c1e0cb902af9f5f92c191223bece0594bf848bdc500b50e 23aefe9cfd041305c5a3b9c7caf3641ffc7d7012b5216c309a64e2280fc2acc1 5,6,28"
 }
 
 _aapanel_panel_dir() { printf '%s\n' "${DSSA_ROOT:-}/www/server/panel"; }

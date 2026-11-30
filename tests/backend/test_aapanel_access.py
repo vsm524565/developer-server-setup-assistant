@@ -257,6 +257,32 @@ class AapanelAccessTests(PanelServer):
         self.assertEqual(gate("ubuntu", "24.04", "ubuntu", "24.04", ops="8")[0], 1, "bt 8 alone enables nothing")
         self.assertEqual(gate("ubuntu", "24.04", "ubuntu", "24.04", ops="5,8,28")[1].split("|")[1], "5,28")
 
+    def test_the_active_allowlist_admits_each_approved_release_only(self):
+        """The real allowlist (not a test line): each approved OS release
+        passes the gate with the verified hashes; neighbouring releases and
+        a changed tools.py do not."""
+        self.prepare_panel()
+        real_tools = "23aefe9cfd041305c5a3b9c7caf3641ffc7d7012b5216c309a64e2280fc2acc1"
+        real_bt = "b38f62e70ee7a2ae2c1e0cb902af9f5f92c191223bece0594bf848bdc500b50e"
+
+        def gate(os_id, version, tools=real_tools):
+            self.os(os_id, version)
+            # Stand-in hashes for the fake wrapper and tools.py: only sha256sum is replaced.
+            result = self.bash(f'sha256sum() {{ case "$1" in --) shift;; esac; case "$1" in *tools.py) '
+                               f'echo "{tools}  $1";; *) echo "{real_bt}  $1";; esac; }}\n'
+                               '_aapanel_gate && printf "%s\\n" "$AAPANEL_OPS"')
+            return result.returncode, result.stdout.strip()
+
+        for os_id, version in (("ubuntu", "24.04"), ("almalinux", "10.3"), ("ubuntu", "22.04"),
+                               ("ubuntu", "26.04"), ("debian", "13"), ("rocky", "10.2")):
+            with self.subTest(os=os_id, version=version):
+                self.assertEqual(gate(os_id, version), (0, "5,6,28"))
+        for os_id, version in (("ubuntu", "20.04"), ("ubuntu", "25.04"), ("debian", "12"), ("debian", "13.1"),
+                               ("rocky", "10.3"), ("rocky", "9.6"), ("almalinux", "10.2"), ("centos", "10")):
+            with self.subTest(untested=f"{os_id} {version}"):
+                self.assertEqual(gate(os_id, version)[0], 1)
+        self.assertEqual(gate("debian", "13", tools="0" * 64)[0], 1, "a changed tools.py")
+
     def test_a_gate_miss_clears_stale_published_details(self):
         self.reset_storage()
         self.dssa("aapanel-access.json").write_text('{"published": true, "access": {"port": 8083}}')
@@ -694,10 +720,12 @@ adopt_component {PLAN_A} apt {definition} apt-vendor-installer || exit 81""")
         self.dssa("aapanel-access.json").symlink_to(target)
         self.assertNotIn("access", self.attach(installed)[0], "a symlinked record is ignored")
 
-    def test_exactly_the_two_approved_entries_are_active_and_8083_is_not_claimed(self):
+    def test_exactly_the_six_approved_entries_are_active_and_8083_is_not_claimed(self):
         result = self.bash("_aapanel_verified_builds")
         self.assertEqual(result.returncode, 0)
-        self.assertEqual(result.stdout.splitlines(), ["ubuntu 24.04 b38f62e70ee7a2ae2c1e0cb902af9f5f92c191223bece0594bf848bdc500b50e 23aefe9cfd041305c5a3b9c7caf3641ffc7d7012b5216c309a64e2280fc2acc1 5,6,28", "almalinux 10.3 b38f62e70ee7a2ae2c1e0cb902af9f5f92c191223bece0594bf848bdc500b50e 23aefe9cfd041305c5a3b9c7caf3641ffc7d7012b5216c309a64e2280fc2acc1 5,6,28"])
+        builds = ("ubuntu 24.04", "almalinux 10.3", "ubuntu 22.04", "ubuntu 26.04", "debian 13", "rocky 10.2")
+        self.assertEqual(result.stdout.splitlines(), [f"{b} b38f62e70ee7a2ae2c1e0cb902af9f5f92c191223bece0594bf848bdc500b50e 23aefe9cfd041305c5a3b9c7caf3641ffc7d7012b5216c309a64e2280fc2acc1 5,6,28" for b in builds],
+                         "one aaPanel 8.0.8 hash pair; bt 8 never enabled")
         for variant in load("aapanel")["variants"]:
             self.assertNotIn(8083, variant["conflicts"]["tcp_ports"])
 

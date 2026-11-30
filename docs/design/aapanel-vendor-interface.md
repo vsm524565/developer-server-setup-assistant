@@ -147,7 +147,40 @@ disclosed. Vivek then signed in by hand with the DSSA-stored password
 ```
 ubuntu 24.04 b38f62e70ee7a2ae2c1e0cb902af9f5f92c191223bece0594bf848bdc500b50e 23aefe9cfd041305c5a3b9c7caf3641ffc7d7012b5216c309a64e2280fc2acc1 5,6,28
 almalinux 10.3 b38f62e70ee7a2ae2c1e0cb902af9f5f92c191223bece0594bf848bdc500b50e 23aefe9cfd041305c5a3b9c7caf3641ffc7d7012b5216c309a64e2280fc2acc1 5,6,28
+ubuntu 22.04 b38f62e70ee7a2ae2c1e0cb902af9f5f92c191223bece0594bf848bdc500b50e 23aefe9cfd041305c5a3b9c7caf3641ffc7d7012b5216c309a64e2280fc2acc1 5,6,28
+ubuntu 26.04 b38f62e70ee7a2ae2c1e0cb902af9f5f92c191223bece0594bf848bdc500b50e 23aefe9cfd041305c5a3b9c7caf3641ffc7d7012b5216c309a64e2280fc2acc1 5,6,28
+debian 13 b38f62e70ee7a2ae2c1e0cb902af9f5f92c191223bece0594bf848bdc500b50e 23aefe9cfd041305c5a3b9c7caf3641ffc7d7012b5216c309a64e2280fc2acc1 5,6,28
+rocky 10.2 b38f62e70ee7a2ae2c1e0cb902af9f5f92c191223bece0594bf848bdc500b50e 23aefe9cfd041305c5a3b9c7caf3641ffc7d7012b5216c309a64e2280fc2acc1 5,6,28
 ```
+
+**Ubuntu 22.04, Ubuntu 26.04, Debian 13 and Rocky 10.2 are active** since
+2026-11-30 (Vivek's approval, after the evidence below). Each VM was
+restored to a clean snapshot (`pre-dssa-complete`, as-is,
+`dssa-panel-resources-ready-20261122`, `BASELINE-CLEAN`) and installed by
+DSSA with the gate closed (plans `837dd5f3…`, `f3666194…`, `f3f15570…`,
+`2eadcd61…`; exit 0, "access setup skipped"). Only counts, exit codes,
+hashes and shapes were recorded.
+
+| Item | ubuntu22 | ubuntu26 | debian13 | rocky10 |
+| --- | --- | --- | --- | --- |
+| Release | 8.0.8 | 8.0.8 | 8.0.8 | 8.0.8 |
+| `bt` / `tools.py` | `b38f62e7…` / `23aefe9c…` | same | same | same |
+| Listener | `webserver` | `webserver` | `webserver` | `BT-Panel` |
+| `data/ssl.pl` | present | present | present | present |
+
+`aapanel_configure_access` from this tree then ran as root on each
+installed VM with the allowlist widened for that run only: exit 0, a
+25-byte `600 root` password file, bt 6/5/28 applied, port, entrance and
+username read back (`users.username` = `aapanel`), loopback HTTPS 200 with
+the page marker on `/aapanel`, record `published: true` (endpoint,
+entrance, port and username true; password false). The same page answered
+200 with the marker from the laptop on each vendor-selected port (ufw on
+the Ubuntu VMs, firewalld on rocky10). The password appeared 0 times in
+`/var/log`, the panel's logs and data, the journal since the run, and all
+process arguments and environments. The exit-zero refusal probes (`/ab`,
+`ab`) were not repeated; the vendor code is hash-identical. **Not yet
+done:** a hand login with the stored password on these four builds, and a
+first full DSSA Apply with the entries enabled.
 
 ## Required before enabling
 
@@ -167,8 +200,8 @@ almalinux 10.3 b38f62e70ee7a2ae2c1e0cb902af9f5f92c191223bece0594bf848bdc500b50e 
   preflight (`disclosure_mismatches`) refuses a plan whose disclosure is
   missing, altered or not declared by the selected definition variant. On
   ubuntu24, ufw stayed active; its rules were not compared before and after.
-- **Login:** done for this build on both families (see the lab
-  observations). Repeat it by hand after the first DSSA run with an entry
+- **Login:** done by hand on ubuntu24 and alma10 (see the lab
+  observations); still to do on ubuntu22, ubuntu26, debian13 and rocky10. Repeat it by hand after the first DSSA run with an entry
   enabled; DSSA itself still records the password as unconfirmed.
 - **bt 8** (port 8083 with vendor firewall changes), and the 8083 conflict
   that comes with it, needs its own approval and lab evidence.
