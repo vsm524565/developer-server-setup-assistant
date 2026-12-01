@@ -87,6 +87,77 @@
       }
     },
     {
+      "variant_id": "almalinux103-vendor-installer",
+      "support": "supported",
+      "platform": {
+        "package_manager": "dnf",
+        "os": [
+          {
+            "id": "almalinux",
+            "versions": [
+              "10.3"
+            ]
+          }
+        ],
+        "architectures": [
+          "x86_64"
+        ]
+      },
+      "detection": {
+        "packages_all": [],
+        "state": "panel_present",
+        "panel": "aapanel"
+      },
+      "conflicts": {
+        "tcp_ports": [
+          80,
+          443
+        ]
+      },
+      "steps": [
+        {
+          "type": "vendor_installer",
+          "url": "https://www.aapanel.com/script/install_panel_en.sh",
+          "args": [
+            "-y"
+          ]
+        },
+        {
+          "type": "hook",
+          "name": "aapanel_configure_access"
+        }
+      ],
+      "verification": [
+        {
+          "type": "hook",
+          "name": "verify_panel_aapanel"
+        }
+      ],
+      "rollback": {
+        "created_paths": []
+      },
+      "hooks": {
+        "verify": "verify_panel_aapanel",
+        "setup": "aapanel_configure_access"
+      },
+      "requirements": {
+        "fresh_server": true,
+        "conflicting_packages": [
+          "nginx",
+          "httpd",
+          "mariadb-server",
+          "mysql-server",
+          "mysql8.4-server",
+          "postgresql-server",
+          "dovecot",
+          "bind"
+        ],
+        "min_ram_mb": 512,
+        "min_disk_mb": 1024
+      },
+      "install_disclosure": "Observed on AlmaLinux 10.3: the aaPanel installer switches SELinux from Enforcing to Permissive and opens firewalld ports 20, 21, 22, 80, 443, the panel port and 39000-40000/tcp."
+    },
+    {
       "variant_id": "dnf-vendor-installer",
       "support": "draft",
       "platform": {

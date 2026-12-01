@@ -49,7 +49,8 @@ class DisclosurePlanTests(PanelServer):
     def test_the_dnf_plan_shows_the_observed_host_changes_before_approval(self):
         entry = self.dnf_entry()
         self.assertEqual(entry["decision"], "INSTALL", entry["reasons"])
-        self.assertEqual(entry["support"], "draft", "the variant stays draft")
+        self.assertEqual((entry["variant_id"], entry["support"]),
+                         ("almalinux103-vendor-installer", "supported"), "promoted 2026-11-30")
         disclosure = entry["details"]["disclosure"]
         self.assertIn("SELinux from Enforcing to Permissive", disclosure)
         self.assertIn("firewalld ports 20, 21, 22, 80, 443, the panel port and 39000-40000/tcp", disclosure)

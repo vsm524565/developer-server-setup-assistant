@@ -113,7 +113,8 @@ class RepositoryDefinitionTests(unittest.TestCase):
         self.assertEqual(support["nginx"], {"draft"})
         # Batch 1 web UI beta promotions (2026-11-30): exact releases only;
         # each keeps at least one draft variant for untested releases.
-        partial = {"caddy", "mongodb", "mysql", "openlitespeed", "php82", "php83", "php84"}
+        # aaPanel: AlmaLinux 10.3 only (2026-11-30), after the visible Web UI acceptance.
+        partial = {"aapanel", "caddy", "mongodb", "mysql", "openlitespeed", "php82", "php83", "php84"}
         for component in partial:
             self.assertEqual(support[component], {"supported", "draft"}, component)
         # Every other components-phase definition stays draft until its lab run.
