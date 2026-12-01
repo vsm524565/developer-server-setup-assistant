@@ -32,7 +32,7 @@ RUN_FILES = frozenset({
 })
 # Returned encrypted to a one-use key held privately by the web UI: kept in
 # memory only, never saved with the run files or shown (secret_share.py).
-PRIVATE_FILES = frozenset({"aapanel-secret.enc"})
+PRIVATE_FILES = frozenset({"panel-secret.enc"})
 MAX_PRIVATE_BYTES = 4096
 STATUSES = frozenset({"finished", "running", "interrupted", "none"})
 MAX_FILE_BYTES = 32 * 1024 * 1024

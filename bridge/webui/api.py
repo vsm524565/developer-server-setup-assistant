@@ -308,6 +308,9 @@ class ApiHandler(BaseHTTPRequestHandler):
             return {"job_id": self.app.start_apply(user, plan_id).id}
         if action in ("report", "resume"):
             return {"job_id": self.app.start_remote(user, action, plan_id).id}
+        if action == "share":
+            # The recorded owner's new password link (failed or expired).
+            return {"job_id": self.app.start_reshare(user, plan_id).id}
         raise ApiError(HTTPStatus.NOT_FOUND, "not_found", "No such API call.")
 
     def job_call(self, method, user, job_id, action, body):

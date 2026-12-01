@@ -222,10 +222,13 @@ class InstallTests(PanelServer):
             1,
         )
         self.write("installers.json", {url: script})
+        # The access hook that follows the installer needs a (stand-in) panel.
+        from tests.backend import cyberpanel_fixture
+        cyberpanel_fixture.install_fake_cyberpanel(self.root, self.state, self.tools)
         code, result, run = self.install_definition(
             definition,
             prelude="export SUDO_COMMAND=bash SUDO_USER=operator SUDO_UID=1000 SUDO_GID=1000 SUDO_TTY=/dev/pts/0 "
-                    "SUDO_HOME=/home/operator",
+                    "SUDO_HOME=/home/operator\nDSSA_CYBERPANEL_LOGIN_DEADLINE=0",
         )
         self.assertEqual(code, 0, run.stderr)
         self.assertEqual(result["outcome"], "installed")

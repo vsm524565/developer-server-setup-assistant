@@ -66,7 +66,7 @@ class Fixture:
         cert, key = certificate(folder)
         self.cert = cert
         self.expires = None  # None: now + the requested ttl
-        self.secrets, self.creates, self.landings = {}, [], []
+        self.secrets, self.creates, self.landings, self.statuses = {}, [], [], []
         fixture = self
 
         class Handler(BaseHTTPRequestHandler):
@@ -122,6 +122,12 @@ class Fixture:
                     expires = (int(time.time() * 1000) + body["ttl"] * 1000 if fixture.expires is None
                                else fixture.expires)
                     return self.send(201, {"id": token, "revokeToken": revoke, "expiresAt": expires})
+                if self.path == "/api/status":
+                    fixture.statuses.append(body)
+                    entry = fixture.secrets.get(body.get("id"))
+                    if not entry:
+                        return self.send(200, {"state": "missing"})
+                    return self.send(200, {"state": "available" if entry["revealLimit"] > 0 else "redeemed"})
                 if self.path == "/api/redeem":
                     entry = fixture.secrets.get(body.get("id"))
                     if not entry or entry["revealLimit"] < 1:
@@ -395,17 +401,17 @@ class MarkerTests(unittest.TestCase):
         out = __import__("io").BytesIO()
         marker = run.MarkerFilter(out)
         blob = b"\x01" * 384
-        marker.feed(b"hello\nDSSA_FILE aapanel-secret.enc " + base64.b64encode(blob) + b"\n"
+        marker.feed(b"hello\nDSSA_FILE panel-secret.enc " + base64.b64encode(blob) + b"\n"
                     b"DSSA_FILE summary.json " + base64.b64encode(b"{}") + b"\nDSSA_EXIT 0\n")
         marker.close()
         self.assertEqual(out.getvalue(), b"hello\n")
-        self.assertEqual(marker.private, {"aapanel-secret.enc": blob})
-        self.assertNotIn("aapanel-secret.enc", marker.files)
+        self.assertEqual(marker.private, {"panel-secret.enc": blob})
+        self.assertNotIn("panel-secret.enc", marker.files)
         with tempfile.TemporaryDirectory() as state:
             outcome = run._finish(0, marker, PLAN_A, Path(state))
             saved = sorted(p.name for p in Path(outcome.directory).iterdir())
         self.assertEqual(saved, ["summary.json"])
-        self.assertEqual(outcome.private, {"aapanel-secret.enc": blob})
+        self.assertEqual(outcome.private, {"panel-secret.enc": blob})
 
 
 class TargetSealTests(PanelServer, StoreBase):
@@ -481,7 +487,7 @@ echo '{{"status": "completed", "results": []}}' > "$DSSA_ROOT/var/lib/dssa/runs/
         start = self.bash(f"source {shlex.quote(str(RUNNER))}\n{stubs}"
                           f"runner_start {PLAN_A} {shlex.quote(str(bundle))} '{{}}' '[]'")
         self.assertEqual(start.returncode, 0, start.stderr)
-        self.assertEqual(self.private(start.stdout), {"aapanel-secret.enc": b"sealed-bytes"})
+        self.assertEqual(self.private(start.stdout), {"panel-secret.enc": b"sealed-bytes"})
         self.assertFalse(self.envelope().exists(), "removed once delivered")
         # A later Report or Resume returns no envelope, even if one reappeared.
         self.envelope().write_bytes(b"late")
@@ -490,7 +496,7 @@ echo '{{"status": "completed", "results": []}}' > "$DSSA_ROOT/var/lib/dssa/runs/
                            f"resume_rollback() {{ echo '{{\"results\": []}}'; }}\nrunner_resume {PLAN_A} apt")
         for result in (report, resume):
             with self.subTest(stdout=result.stdout[:30]):
-                self.assertNotIn("aapanel-secret.enc", result.stdout)
+                self.assertNotIn("panel-secret.enc", result.stdout)
                 self.assertEqual(self.private(result.stdout), {})
 
     def test_an_undelivered_envelope_expires_after_a_day(self):

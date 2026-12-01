@@ -22,7 +22,7 @@ const HOP_BY_HOP = new Set(["connection", "keep-alive", "proxy-authenticate", "p
 const TARGET_RE = /^[a-z0-9][a-z0-9_-]{0,63}$/;
 const PLAN_ID_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/;
 const JOB_ID_RE = /^[0-9a-f]{16}$/;
-const PLAN_ACTIONS = new Set(["approve", "apply", "report", "resume"]);
+const PLAN_ACTIONS = new Set(["approve", "apply", "report", "resume", "share"]);
 
 // Plan and run paths ported in step 5 (others under /plans and /jobs are forwarded).
 function runScreen(method, parts) {
@@ -343,7 +343,9 @@ export function createFrontend(config) {
     try {
       if (kind === "plans" && req.method === "GET") {
         const view = await call("GET", `/api/plans/${id}`, { token });
-        if (view.historical) return forward(req, res);
+        // A plan that has run shows its saved report, the panel login and the
+        // owner's password link: still the Python page's until step 7.
+        if (view.historical || view.already_run) return forward(req, res);
         return send(res, 200, plans.planPage(me, version, view));
       }
       if (kind === "plans" && action === "approve") {

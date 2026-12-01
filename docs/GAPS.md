@@ -11,6 +11,29 @@
   root before the password. Needs a decision: an input-wait limit in the
   runner, a Stop control for the run's owner, or both.
 
+- [MEDIUM] Panel password-link recovery after temporary access ends still
+  requires implementation: successful Apply automatically ends that access,
+  the historical report offers no renewal, and reconnecting does not bind
+  the old plan to the new connection. Provide owner-authorized recovery
+  through a newly verified connection without rotating the stored password;
+  root-file retrieval is only a fallback, not the intended developer flow.
+
+- [MEDIUM] Panel credentials (2026-12-01) are verified with a stand-in
+  CyberPanel and a local Secret Share fixture only. Still live: the
+  CyberPanel administrator check, password set and loopback sign-in on a
+  real panel (Ubuntu and AlmaLinux); a saved-server Apply that makes a link;
+  the report -> reveal -> panel sign-in browser flow; and a renewal after a
+  failed or expired link. CyberPanel's own /etc/cyberpanel/adminPass keeps
+  the installer's password, which no longer signs in after DSSA sets its
+  own; decide whether to say so on the server as well.
+
+- [LOW] The assignment named https://secre.vivekshyamm.com. That name
+  presents a *.dotspeaks.com certificate, so DSSA keeps
+  https://secret.vivekshyamm.com (its own certificate). Confirm the name.
+
+- [LOW] The report shows a link's reveal limit, not how many reveals are
+  left; the service's status call only answers for the renewal check.
+
 - [LOW] Panel hold closure (2026-12-01) still to observe: aaPanel's first
   enabled Apply and hand login on Debian 13 and Rocky 10.2 (and later
   Ubuntu 22.04/26.04) before their exact variants are promoted; a ufw rule

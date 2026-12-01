@@ -23,10 +23,29 @@
 
 _runner_dir() { printf '%s/runs/%s' "$(_tx_state_dir)" "$1"; }
 
-# aaPanel's sealed password for the web UI's Secret Share link: kept outside
-# the retained run folder and emitted once, by the initial Apply only, then
-# removed (Report and Resume never return it).
+# A panel's sealed password for the web UI's Secret Share link: kept outside
+# the retained run folder and emitted once, by the initial Apply (or an
+# owner's share request) only, then removed (Report and Resume never return
+# it).
 _runner_envelope() { printf '%s/envelopes/%s.enc' "$(_tx_state_dir)" "$1"; }
+
+# The panel whose verified login this run published (aaPanel, CyberPanel),
+# or nothing.
+_runner_shared_panel() {
+    jq -r 'first(.results[]? | select((.component == "aapanel" or .component == "cyberpanel")
+                                      and .outcome == "installed" and (.access | type == "object"))
+                | .component) // empty' "$1" 2>/dev/null
+}
+
+# Seal PANEL's stored password to PUBLIC_KEY into the plan's envelope.
+_runner_seal() {
+    local plan_id="$1" panel="$2" pub="$3" envelope
+    envelope="$(_runner_envelope "$plan_id")"
+    declare -F "${panel}_seal_password" >/dev/null || return 1
+    (umask 077 && mkdir -p -- "${envelope%/*}") && chmod 700 -- "${envelope%/*}" &&
+        [[ -d "${envelope%/*}" && ! -L "${envelope%/*}" ]] || return 1
+    "${panel}_seal_password" "$pub" "$envelope" || true
+}
 
 _runner_emit() {
     # Usage: _runner_emit NAME FILE   (missing files are skipped)
@@ -105,7 +124,7 @@ runner_start() {
     # whole log travels back below.
     _runner_emit_all "$plan_id"
     # One shot: the sealed password goes back with this Apply only.
-    _runner_emit aapanel-secret.enc "$(_runner_envelope "$plan_id")"
+    _runner_emit panel-secret.enc "$(_runner_envelope "$plan_id")"
     rm -f -- "$(_runner_envelope "$plan_id")"
     # No summary means the run process died before finishing (for
     # example killed): its transaction is unfinished, not complete.
@@ -136,19 +155,51 @@ runner_run() {
     (umask 077 && jq . <<< "$summary" > "$run/summary.json.tmp") &&
         mv -f -- "$run/summary.json.tmp" "$run/summary.json"
     sync -- "$run/summary.json" 2>/dev/null || true
-    # aaPanel's verified login was published: encrypt its password for the
+    # A panel's verified login was published: encrypt its password for the
     # owner's Secret Share link. Any failure keeps the root-only file only.
-    if [[ -n "${DSSA_SHARE_PUBKEY:-}" ]] && declare -F aapanel_seal_password >/dev/null &&
-       jq -e 'any(.results[]?; .component == "aapanel" and .outcome == "installed" and (.access | type == "object"))' \
-           <<< "$summary" >/dev/null 2>&1; then
-        local envelope
-        envelope="$(_runner_envelope "$plan_id")"
-        if (umask 077 && mkdir -p -- "${envelope%/*}") && chmod 700 -- "${envelope%/*}" &&
-           [[ -d "${envelope%/*}" && ! -L "${envelope%/*}" ]]; then
-            aapanel_seal_password "$DSSA_SHARE_PUBKEY" "$envelope" || true
-        fi
+    if [[ -n "${DSSA_SHARE_PUBKEY:-}" ]]; then
+        local panel
+        panel="$(_runner_shared_panel "$run/summary.json")"
+        [[ -n "$panel" ]] && _runner_seal "$plan_id" "$panel" "$DSSA_SHARE_PUBKEY"
     fi
     return "$rc"
+}
+
+# Usage: runner_share PLAN_ID PUBLIC_KEY_PEM
+# An owner's request for a new Secret Share link (the earlier one failed or
+# expired): seal the panel's stored password again, from this plan's
+# finished run only. The password is read, never changed (no rotation).
+runner_share() {
+    local plan_id="$1" pub="$2" run panel
+    _tx_require_privilege || return 2
+    _tx_valid_plan_id "$plan_id" || return 2
+    dssa_require_commands report && _tx_check_state_dir || { printf 'DSSA_EXIT 2\n'; return 2; }
+    run="$(_runner_dir "$plan_id")"
+    if [[ -z "$pub" ]]; then
+        echo "ERROR: No Secret Share key was sent; nothing was read." >&2
+        printf 'DSSA_EXIT 2\n'; return 2
+    fi
+    if [[ ! -f "$run/summary.json" || -L "$run/summary.json" ]]; then
+        echo "ERROR: This plan has no finished run on this server; nothing to share." >&2
+        printf 'DSSA_EXIT 2\n'; return 2
+    fi
+    panel="$(_runner_shared_panel "$run/summary.json")"
+    if [[ -z "$panel" ]]; then
+        echo "ERROR: This run published no verified panel login; nothing to share." >&2
+        printf 'DSSA_EXIT 2\n'; return 2
+    fi
+    rm -f -- "$(_runner_envelope "$plan_id")"
+    _runner_seal "$plan_id" "$panel" "$pub"
+    if [[ -f "$(_runner_envelope "$plan_id")" ]]; then
+        _runner_emit panel-secret.enc "$(_runner_envelope "$plan_id")"
+        rm -f -- "$(_runner_envelope "$plan_id")"
+        printf 'DSSA_STATUS finished\n'
+        printf 'DSSA_EXIT 0\n'
+        return 0
+    fi
+    echo "ERROR: The stored $panel password could not be encrypted; it stays root-only on the server." >&2
+    printf 'DSSA_EXIT 3\n'
+    return 3
 }
 
 # Usage: runner_report PLAN_ID

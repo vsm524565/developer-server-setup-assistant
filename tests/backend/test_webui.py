@@ -3216,7 +3216,10 @@ class LegacyPlanTests(HttpBase):
         response, body = self.read_panel(self.login())
         self.assertEqual(response.status, 200)
         self.assertIn(f'value="{self.LINK}"', body)
-        self.assertIn("Up to 10 reveals until 2030-03-17", body)
+        self.assertIn("<dt>Expires</dt><dd>2030-03-17", body)
+        self.assertIn("<dt>Reveal limit</dt><dd>10 reveals</dd>", body)
+        self.assertNotIn('action="/plans/', body.split("Saved run report")[1],
+                         "an ended connection offers no new link, only the fallback")
         self.assertIn("/root/.dssa/aapanel-password", body, "the root-only fallback stays")
         self.assertNotIn("R" * 43, body, "the revoke token is not shown")
         artifacts = self.config.audit.read_text() + "".join(
@@ -3245,7 +3248,7 @@ class LegacyPlanTests(HttpBase):
         for fields, text in (({"state": "failed", "reason": "tls"},
                               "HTTPS certificate could not be verified."),
                              ({"state": "failed", "reason": "<script>"}, "No password link was created."),
-                             ({"state": "pending"}, "No password link was created."),
+                             ({"state": "pending"}, "The password link is being made"),
                              ({"state": "ready", "link": "https://evil.example/#x", "expires_at": 1},
                               "No password link was created.")):
             with self.subTest(fields=fields):
@@ -3290,7 +3293,6 @@ class LegacyPlanTests(HttpBase):
         self.assertEqual(env["A"], "1")
         for user, plan, act in (("bob", {"runnable": ["aapanel"]}, action),
                                 ("alice", {"runnable": ["nginx"]}, action),
-                                ("alice", {"runnable": ["aapanel"]}, SimpleNamespace(tag=None, target="tmp1", env={})),
                                 ("alice", {"runnable": ["aapanel"]},
                                  SimpleNamespace(tag="dssa-temp-" + "d" * 16, target="tmp1", env={}))):
             with self.subTest(user=user, plan=plan, tag=act.tag):
@@ -3308,7 +3310,7 @@ class LegacyPlanTests(HttpBase):
             done.set()
             return "ready"
 
-        outcome = SimpleNamespace(private={"aapanel-secret.enc": b"sealed"})
+        outcome = SimpleNamespace(private={"panel-secret.enc": b"sealed"})
         job = SimpleNamespace(outcome=outcome, code=0)
         with mock.patch.object(self.app.shares, "complete", side_effect=complete):
             thread = self.app.start_share("alice", plan_id, "tmp1", job)

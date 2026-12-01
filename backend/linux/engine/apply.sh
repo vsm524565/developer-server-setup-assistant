@@ -23,21 +23,24 @@
 #             4 rollback incomplete or engine error (server needs review),
 #             2 refused before any change.
 
-# aaPanel installed by this run: copy its verified, published login (scheme,
-# port, entrance, username; never the password) into its result, for the
-# owner's saved run report. Prints RESULTS_JSON, unchanged otherwise.
+# A panel installed by this run (aaPanel, CyberPanel): copy its verified,
+# published login (scheme, port, path, username; never the password) into
+# its result, for the owner's saved run report. Prints RESULTS_JSON,
+# unchanged otherwise.
 _apply_attach_panel_access() {
-    local results="$1" access=""
-    if declare -F aapanel_published_access >/dev/null &&
-       jq -e 'any(.[]; .component == "aapanel" and .outcome == "installed")' <<< "$results" >/dev/null 2>&1; then
-        access="$(aapanel_published_access)"
-    fi
-    if [[ -n "$access" ]]; then
-        jq -c --argjson a "$access" '
-            map(if .component == "aapanel" and .outcome == "installed" then . + {access: $a} else . end)' <<< "$results"
-    else
-        printf '%s\n' "$results"
-    fi
+    local results="$1" access panel
+    for panel in aapanel cyberpanel; do
+        access=""
+        if declare -F "${panel}_published_access" >/dev/null &&
+           jq -e --arg p "$panel" 'any(.[]; .component == $p and .outcome == "installed")' <<< "$results" >/dev/null 2>&1; then
+            access="$("${panel}_published_access")"
+        fi
+        if [[ -n "$access" ]]; then
+            results="$(jq -c --arg p "$panel" --argjson a "$access" '
+                map(if .component == $p and .outcome == "installed" then . + {access: $a} else . end)' <<< "$results")"
+        fi
+    done
+    printf '%s\n' "$results"
 }
 
 # Usage: apply_plan PLAN_JSON DEFINITIONS_JSON

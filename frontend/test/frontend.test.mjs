@@ -97,6 +97,7 @@ const bridge = http.createServer((req, res) => {
     if (req.url === `/api/plans/${PLAN}/approve`) { state.approved = value; return json(200, {}); }
     if (req.url === `/api/plans/${PLAN}/apply`) return json(400, { error: "refused", message: "Apply refused: <expired>.", issues: [] });
     if (req.url === `/api/plans/${PLAN}/report`) return json(200, { job_id: "00112233aabbccdd" });
+    if (req.url === `/api/plans/${PLAN}/share`) return json(200, { job_id: "00112233aabbccdd" });
     if (req.url === "/api/jobs/00112233aabbccdd") return json(200, { id: "00112233aabbccdd", kind: "apply", plan_id: PLAN, target: "web1", user: "alice" });
     if (req.url.startsWith("/api/jobs/00112233aabbccdd/poll")) return json(200, { offset: 3, text: "<a>", running: true, exit_code: null, seen: req.url });
     if (req.url === "/api/jobs/00112233aabbccdd/input") return json(200, { sent: true, line: value.line });
@@ -412,6 +413,11 @@ test("plan page: the bridge decides, the frontend renders escaped controls", asy
   state.plan = { historical: true };
   const historical = await get(`/plans/${PLAN}`, cookie);
   assert.equal(historical.headers.get("x-dssa-served-by"), "pages", "read-only historical page is forwarded");
+  state.plan = { ...PLAN_VIEW, already_run: { status: "completed", outcomes: "cyberpanel: installed" } };
+  const ran = await get(`/plans/${PLAN}`, cookie);
+  assert.equal(ran.headers.get("x-dssa-served-by"), "pages", "the saved report and password link stay Python's");
+  p = await post(`/plans/${PLAN}/share`, { csrf }, cookie);
+  assert.equal(p.headers.get("location"), "/jobs/00112233aabbccdd", "the owner's new password link");
   state.plan = PLAN_VIEW;
   assert.equal((await get("/plans/not-a-plan", cookie)).headers.get("x-dssa-served-by"), "pages");
 });

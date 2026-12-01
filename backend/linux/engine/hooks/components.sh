@@ -441,16 +441,22 @@ aapanel_published_access() {
 # to the web UI's one-use public key (RSA-OAEP-SHA256) for the owner's Secret
 # Share link. The password reaches openssl only on stdin; tracing is off.
 # Never fails the run: without openssl or on any error the root-only file
-# stays the only copy.
+# stays the only copy. It never changes the password (no rotation).
 aapanel_seal_password() {
+    _dssa_seal_password_file "$1" "$2" "${DSSA_ROOT:-}/root/.dssa/aapanel-password" aapanel
+}
+
+# _dssa_seal_password_file PUBLIC_KEY_PEM OUT PASSWORD_FILE LABEL: the shared
+# sealing step for a panel's stored password (aaPanel, CyberPanel).
+_dssa_seal_password_file() {
     local -
     set +x
-    local pub="$1" out="$2" file="${DSSA_ROOT:-}/root/.dssa/aapanel-password" keyfile tmp
+    local pub="$1" out="$2" file="$3" label="$4" keyfile tmp
     [[ -n "$pub" ]] || return 0
     command -v openssl >/dev/null 2>&1 && command -v timeout >/dev/null 2>&1 ||
-        { echo "aapanel: openssl or timeout is missing; no Secret Share link (the password stays in the root-only file)" >&2; return 0; }
+        { echo "$label: openssl or timeout is missing; no Secret Share link (the password stays in the root-only file)" >&2; return 0; }
     _aapanel_safe_secret "$file" ||
-        { echo "aapanel: the stored password file is unsafe; no Secret Share link" >&2; return 0; }
+        { echo "$label: the stored password file is unsafe; no Secret Share link" >&2; return 0; }
     rm -f -- "$out"
     keyfile="$(umask 077 && mktemp -- "$out.key.XXXXXX")" || return 0
     tmp="$(umask 077 && mktemp -- "$out.XXXXXX")" || { rm -f -- "$keyfile"; return 0; }
@@ -460,10 +466,10 @@ aapanel_seal_password() {
             -pkeyopt rsa_padding_mode:oaep -pkeyopt rsa_oaep_md:sha256 -pkeyopt rsa_mgf1_md:sha256 \
             -out "$tmp" >/dev/null 2>&1 && [[ -s "$tmp" ]]; then
         mv -f -T -- "$tmp" "$out"
-        echo "aapanel: the password was encrypted for the owner's Secret Share link" >&2
+        echo "$label: the password was encrypted for the owner's Secret Share link" >&2
     else
         rm -f -- "$tmp"
-        echo "aapanel: could not encrypt the password for Secret Share; the root-only file stays the fallback" >&2
+        echo "$label: could not encrypt the password for Secret Share; the root-only file stays the fallback" >&2
     fi
     rm -f -- "$keyfile"
     return 0

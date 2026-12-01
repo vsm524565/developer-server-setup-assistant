@@ -1267,15 +1267,21 @@ class App:
 
     def share_env(self, user, plan_id, plan, action):
         """The run's environment, with a one-use Secret Share public key when
-        this temporary plan installs aaPanel for its recorded owner. Any
-        problem here only means no link: the root-only file stays."""
+        this plan installs a panel whose password DSSA shares (aaPanel,
+        CyberPanel). The owner is the user who applies it: on a temporary
+        connection that must be the plan's recorded owner; on a saved server
+        it is the approver (start_apply refuses anyone else). Any problem
+        here only means no link: the root-only file stays."""
 
-        owner = self.plan_owners.get(plan_id) or {}
-        if (action.tag is None or "aapanel" not in plan.get("runnable", [])
-                or owner.get("owner") != user or owner.get("connection") != action.tag):
+        panel = next((p for p in secret_share.PANELS if p in plan.get("runnable", [])), None)
+        if panel is None:
             return action.env
+        if action.tag is not None:
+            owner = self.plan_owners.get(plan_id) or {}
+            if owner.get("owner") != user or owner.get("connection") != action.tag:
+                return action.env
         try:
-            public = self.shares.prepare(plan_id, user, action.tag, action.target)
+            public = self.shares.prepare(plan_id, user, action.tag, action.target, panel)
         except Exception:  # never block the install over the share
             public = None
         return dict(action.env, DSSA_SHARE_PUBKEY_FILE=str(public)) if public else action.env
@@ -1310,6 +1316,39 @@ class App:
         thread = threading.Thread(target=share, daemon=True)
         thread.start()
         return thread
+
+    def start_reshare(self, user, plan_id):
+        """The recorded owner's recovery for a failed or expired link: the
+        server seals the panel's stored password again (never a new one)
+        for a new link, through the plan's own connection."""
+
+        if self.shares.for_owner(plan_id, user) is None:
+            raise ApprovalError("Only the user who installed the panel can make a new password link.")
+        with self.bound_action(user, plan_id) as action:
+            target, key = action.target, action.plan["target"]["host_key_sha256"]
+            try:
+                public = self.shares.renew(plan_id, user, action.tag, self.shares.still_available)
+            except ValueError as error:
+                raise ApprovalError(str(error)) from None
+            env = dict(action.env, DSSA_SHARE_PUBKEY_FILE=str(public))
+            with self.lock:
+                self.still_bound(action)
+                job = None
+                try:
+                    job = Job("share", ["bash", str(run.RUN_SCRIPT), "share", target, plan_id, key], env,
+                              plan_id, target, user,
+                              lambda job: self.start_share(user, plan_id, target, job))
+                    self.audit(user, "secret_share_renew", plan_id=plan_id, target=target, job=job.id)
+                except Exception as error:
+                    self.retire_share(plan_id)
+                    raise self.start_failed(user, "share", plan_id, target, job and job.id, error, None,
+                                            False, "preparing the run") from None
+                try:
+                    return self.jobs.start(job)
+                except JobStartError as error:
+                    self.retire_share(plan_id)
+                    raise self.start_failed(user, "share", plan_id, target, job.id, error, None,
+                                            error.launched, "starting the run", error.stopped) from None
 
     def start_apply(self, user, plan_id, on_finish=None):
         """Like main.step_apply: log in first, then use the approval, then run."""
@@ -1348,22 +1387,21 @@ class App:
                         plan_bytes = path.read_bytes()
                     digest = "sha256:" + hashlib.sha256(plan_bytes).hexdigest()
                     env = self.share_env(user, plan_id, plan, action) if kind == "apply" else action.env
-                    if action.tag is not None:
+                    then = on_finish
+
+                    def on_finish(job, then=then):
+                        if then:
+                            then(job)
+                        try:  # the owner's password link, saved servers and temporary alike
+                            self.start_share(user, plan_id, target, job)
+                        except Exception:  # never in the way of key cleanup
+                            pass
                         # Item 2: a successful run ends temporary access; after a failure it
                         # stays (until the window ends) so Report and Resume rollback still work.
-                        then = on_finish
-
-                        def on_finish(job, then=then):
-                            if then:
-                                then(job)
-                            try:
-                                self.start_share(user, plan_id, target, job)
-                            except Exception:  # never in the way of key cleanup
-                                pass
-                            if job.code == 0:
-                                threading.Thread(target=self.end_temporary,
-                                                 args=(user, target, "run finished", action.tag),
-                                                 daemon=True).start()
+                        if action.tag is not None and job.code == 0:
+                            threading.Thread(target=self.end_temporary,
+                                             args=(user, target, "run finished", action.tag),
+                                             daemon=True).start()
                     job = Job("apply", ["bash", str(run.RUN_SCRIPT), "apply", target, str(path), digest],
                               env, plan_id, target, user, on_finish)
                     # No audit line, no run: a failure here starts nothing.
@@ -1647,54 +1685,104 @@ SAVED_AT_RE = re.compile(r"^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}Z$")
 SAVED_SUMMARY_LIMIT = 1 << 20
 
 
-def share_html(share):
-    """The owner's Secret Share link, or why there is none (fixed texts)."""
+PANEL_PASSWORD_FILE = {"aapanel": "/root/.dssa/aapanel-password", "cyberpanel": "/root/.dssa/cyberpanel-password"}
 
-    fallback = ('The password is also stored root-only in <code>/root/.dssa/aapanel-password</code> '
-                'on the server.')
+
+def share_when(expires):
+    """A stored expiry (milliseconds) as UTC text, or None."""
+    if not secret_share.valid_expiry(expires):
+        return None
+    try:
+        return time.strftime("%Y-%m-%d %H:%M UTC", time.gmtime(expires // 1000))
+    except (OverflowError, OSError, ValueError):
+        return None
+
+
+def share_html(share, recovery=None, panel="aapanel"):
+    """The owner's Secret Share link and its expiry and reveal limit, or why
+    there is none, and the owner's recovery action (fixed texts).
+
+    share: the owner's record (None for anyone else). recovery: None, or
+    {"csrf": hidden field, "plan_id": ..., "possible": bool}; offered only
+    with a record, so only to the recorded owner."""
+
+    path = PANEL_PASSWORD_FILE.get(panel, PANEL_PASSWORD_FILE["aapanel"])
+    fallback = f'The password is also stored root-only in <code>{esc(path)}</code> on the server.'
     if not isinstance(share, dict):
         return f'<p>{fallback}</p>'
-    state = share.get("state")
-    link, expires = share.get("link"), share.get("expires_at")
-    when = None
-    if secret_share.valid_expiry(expires):
-        try:
-            when = time.strftime("%Y-%m-%d %H:%M UTC", time.gmtime(expires // 1000))
-        except (OverflowError, OSError, ValueError):
-            when = None
+    state = secret_share.ShareStore.status(share)
+    link, when = share.get("link"), share_when(share.get("expires_at"))
+
+    def recover(label):
+        if not recovery:
+            return ""
+        if not recovery.get("possible"):
+            return ('<p class="hint">A new link needs the server connection, and this temporary connection '
+                    'has ended. Connect again only if you need it; the password stays in the file above.</p>')
+        return (f'<form method="post" action="/plans/{esc(recovery["plan_id"])}/share" class="inline">'
+                f'{recovery["csrf"]}<button>{esc(label)}</button></form>'
+                '<p class="hint">DSSA reads the stored password on the server again and makes a new link with '
+                'the same limits. It does not change the panel password.</p>')
+
     if state == "ready" and isinstance(link, str) and secret_share.LINK_RE.fullmatch(link) and when:
         return (f'<div class="secret-share"><p><b>Password link</b> (Secret Share, only for you): '
                 f'<input readonly value="{esc(link)}" aria-label="Secret Share password link"></p>'
-                f'<p>Up to {secret_share.REVEAL_LIMIT} reveals until {esc(when)}. Anyone with this link can '
-                f'read the password, so share it only with the person who needs it.</p><p>{fallback}</p></div>')
-    reason = secret_share.FAILURES.get(share.get("reason")) if state == "failed" else None
-    why = reason or "No password link was created."
-    return f'<p>{esc(why)} {fallback}</p>'
+                f'<dl class="meta"><div><dt>Expires</dt><dd>{esc(when)}</dd></div>'
+                f'<div><dt>Reveal limit</dt><dd>{secret_share.REVEAL_LIMIT} reveals</dd></div></dl>'
+                f'<p>Anyone with this link can read the password until it expires or its reveals are used, '
+                f'so share it only with the person who needs it.</p><p>{fallback}</p>'
+                f'{recover("The link no longer opens? Make a new password link")}</div>')
+    if state == "expired":
+        return (f'<div class="secret-share"><p class="warn" role="status">The password link expired'
+                f'{" on " + esc(when) if when else ""}.</p><p>{fallback}</p>'
+                f'{recover("Make a new password link")}</div>')
+    if state == "pending":
+        return (f'<div class="secret-share"><p role="status">The password link is being made; reload this page '
+                f'in a moment.</p><p>{fallback}</p></div>')
+    reason = secret_share.FAILURES.get(share.get("reason")) or "No password link was created."
+    return (f'<div class="secret-share"><p class="warn" role="status">{esc(reason)}</p><p>{fallback}</p>'
+            f'{recover("Make a new password link")}</div>')
 
 
-def aapanel_access_html(entry, host, share=None):
-    """aaPanel's verified HTTPS login from a saved result: shown only when
+def aapanel_access_html(entry, host, share=None, recovery=None):
+    """aaPanel's verified HTTPS login (vendor-selected port, /aapanel, user
+    aapanel). Kept for callers of the earlier name."""
+    return panel_access_html("aapanel", entry, host, share, recovery)
+
+
+# What each panel's published login must be, exactly (anything else is not shown).
+PANEL_ACCESS = {
+    "aapanel": {"title": "aaPanel login", "path": "/aapanel", "username": "aapanel", "port": None,
+                "checked": "entrance, username and HTTPS page"},
+    "cyberpanel": {"title": "CyberPanel login", "path": "/", "username": "admin", "port": 8090,
+                   "checked": "administrator account and a sign-in over HTTPS"},
+}
+
+
+def panel_access_html(panel, entry, host, share=None, recovery=None):
+    """A panel's verified HTTPS login from a saved result: shown only when
     the panel was installed by that run and every field is exactly what
-    DSSA sets (vendor-selected port, /aapanel, user aapanel). Never the
-    password: it stays root-only on the server."""
+    DSSA sets. Never the password: it stays root-only on the server."""
 
+    spec = PANEL_ACCESS.get(panel)
     access = entry.get("access")
-    if entry.get("outcome") != "installed" or not isinstance(access, dict):
+    if spec is None or entry.get("outcome") != "installed" or not isinstance(access, dict):
         return ""
     port = access.get("port")
-    if (access.get("scheme") != "https" or access.get("path") != "/aapanel"
-            or access.get("username") != "aapanel" or type(port) is not int or not 1 <= port <= 65535):
+    if (access.get("scheme") != "https" or access.get("path") != spec["path"]
+            or access.get("username") != spec["username"] or type(port) is not int or not 1 <= port <= 65535
+            or (spec["port"] is not None and port != spec["port"])):
         return ""
     address = host if host else "SERVER-ADDRESS"
     note = "" if host else " Replace SERVER-ADDRESS with the address you connected to."
-    return (f'<div class="panel-access"><h3>aaPanel login</h3><dl class="meta">'
-            f'<div><dt>URL</dt><dd><code>https://{esc(address)}:{port}/aapanel</code></dd></div>'
-            f'<div><dt>Username</dt><dd><code>aapanel</code></dd></div></dl>'
-            f'<p>Verified on the server after install (entrance, username and HTTPS page).{esc(note)} '
-            f'The password itself is never shown on this page.</p>{share_html(share)}</div>')
+    return (f'<div class="panel-access"><h3>{esc(spec["title"])}</h3><dl class="meta">'
+            f'<div><dt>URL</dt><dd><code>https://{esc(address)}:{port}{esc(spec["path"])}</code></dd></div>'
+            f'<div><dt>Username</dt><dd><code>{esc(spec["username"])}</code></dd></div></dl>'
+            f'<p>Verified on the server after install ({esc(spec["checked"])}).{esc(note)} '
+            f'The password itself is never shown on this page.</p>{share_html(share, recovery, panel)}</div>')
 
 
-def saved_run_report(plan_id, plan, host=None, share=None):
+def saved_run_report(plan_id, plan, host=None, share=None, recovery=None):
     """The Saved run report for an authorized reader of a historical plan:
     read from this machine only (no SSH, no job). Only known statuses and
     outcomes, for components in the plan, are shown; anything else is
@@ -1728,8 +1816,8 @@ def saved_run_report(plan_id, plan, host=None, share=None):
         outcome = entry.get("outcome")
         outcome = outcome if isinstance(outcome, str) and outcome in SAVED_OUTCOMES else "unrecognised"
         rows.append(f'<tr><td>{esc(component)}</td><td>{esc(outcome)}</td></tr>')
-        if component == "aapanel":
-            extras.append(aapanel_access_html(entry, host, share))
+        if component in PANEL_ACCESS:
+            extras.append(panel_access_html(component, entry, host, share, recovery))
     finished = (f' · finished {esc(at)}' if isinstance(at, str) and SAVED_AT_RE.fullmatch(at) else "")
     table = (f'<table><tr><th>Component</th><th>Outcome</th></tr>{"".join(rows)}</table>' if rows
              else '<p>No component results were saved.</p>')
@@ -2136,6 +2224,19 @@ class Handler(BaseHTTPRequestHandler):
         if view["historical"]:
             return self.historical_plan_page(session, plan_id, plan)
         body = plan_summary(plan, not self.app.config.testing) + plan_view.render_controls(view, csrf(session))
+        if view["already_run"]:
+            # The saved report with the panel login; the password link only
+            # for its recorded owner, who can also make a new one.
+            share = self.app.shares.for_owner(plan_id, session["user"])
+            target = plan["target"]["target_id"]
+            host = self.app.connection_host(plan_id)
+            if host is None and target not in self.app.temporary:
+                try:
+                    host = self.app.host_of(target)
+                except run.RunError:
+                    host = None
+            recovery = {"csrf": csrf(session), "plan_id": plan_id, "possible": True}
+            body += saved_run_report(plan_id, plan, host, share, recovery)
         self.send_html(page("Plan", body, session))
 
     def historical_plan_page(self, session, plan_id, plan):
@@ -2147,7 +2248,9 @@ class Handler(BaseHTTPRequestHandler):
         # Authorized by plan_page (recorded owner) before this reads anything.
         # Offline: the owner's private Secret Share record, if one exists.
         share = self.app.shares.for_owner(plan_id, session["user"])
-        body = plan_summary(plan, not self.app.config.testing) + saved_run_report(plan_id, plan, self.app.connection_host(plan_id), share)
+        recovery = {"csrf": csrf(session), "plan_id": plan_id, "possible": False}
+        body = plan_summary(plan, not self.app.config.testing) + saved_run_report(
+            plan_id, plan, self.app.connection_host(plan_id), share, recovery)
         body += (f'<p class="notice" role="status">This plan was made on an earlier temporary connection to '
                  f'<b>{esc(target)}</b>{" before ownership was recorded" if legacy else ", which has ended"}. '
                  f'You can read it and its saved run report here, but it cannot be approved, applied, '
@@ -2274,6 +2377,8 @@ class Handler(BaseHTTPRequestHandler):
                     return self.redirect(f"/jobs/{self.app.start_apply(user, plan_id).id}")
                 if action in ("report", "resume"):
                     return self.redirect(f"/jobs/{self.app.start_remote(user, action, plan_id).id}")
+                if action == "share":
+                    return self.redirect(f"/jobs/{self.app.start_reshare(user, plan_id).id}")
             if len(parts) == 4 and parts[1] == "batches" and parts[2] in self.app.batches:
                 if parts[3] == "approve":
                     self.app.approve_batch(user, parts[2], self.typed(form))

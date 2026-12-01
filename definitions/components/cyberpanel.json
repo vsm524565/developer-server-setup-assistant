@@ -46,6 +46,10 @@
             "-p",
             "r"
           ]
+        },
+        {
+          "type": "hook",
+          "name": "cyberpanel_configure_access"
         }
       ],
       "verification": [
@@ -58,7 +62,8 @@
         "created_paths": []
       },
       "hooks": {
-        "verify": "verify_panel_cyberpanel"
+        "verify": "verify_panel_cyberpanel",
+        "setup": "cyberpanel_configure_access"
       },
       "requirements": {
         "fresh_server": true,
@@ -116,6 +121,10 @@
             "-p",
             "r"
           ]
+        },
+        {
+          "type": "hook",
+          "name": "cyberpanel_configure_access"
         }
       ],
       "verification": [
@@ -128,7 +137,8 @@
         "created_paths": []
       },
       "hooks": {
-        "verify": "verify_panel_cyberpanel"
+        "verify": "verify_panel_cyberpanel",
+        "setup": "cyberpanel_configure_access"
       },
       "requirements": {
         "fresh_server": true,

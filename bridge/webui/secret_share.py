@@ -1,14 +1,15 @@
-"""Owner-only Secret Share links for aaPanel's generated password.
+"""Owner-only Secret Share links for a panel's generated password (aaPanel,
+CyberPanel), on saved servers and temporary connections alike.
 
-Flow (one share per plan, never minted twice):
+Flow (one share per plan and generation, never minted twice):
 
-1. prepare(): before a temporary Apply, a one-use RSA-3072 key pair is made
-   in a private, owner-scoped folder. Only the public key goes to the
-   server (in the run bundle).
-2. On the server, after aaPanel's login is verified, the root-only password
-   file is encrypted to that public key (RSA-OAEP-SHA256) and returned as
-   the private result file ``aapanel-secret.enc``. It never reaches the run
-   folder, the terminal or a log on this machine.
+1. prepare(): before an Apply that installs a panel, a one-use RSA-3072 key
+   pair is made in a private, owner-scoped folder. Only the public key goes
+   to the server (in the run bundle).
+2. On the server, after the panel's login is verified, the root-only
+   password file is encrypted to that public key (RSA-OAEP-SHA256) and
+   returned as the private result file ``panel-secret.enc``. It never
+   reaches the run folder, the terminal or a log on this machine.
 3. complete(): the password is decrypted in memory, encrypted again in
    Secret Share's v1 format (AES-256-GCM, 12-byte IV prefix, associated data
    ``secret-share:v1:secret``, base64url), and posted over verified HTTPS.
@@ -19,6 +20,17 @@ A record is created once (exclusive create) and moves pending -> creating
 -> ready | failed. A record found in "creating" (an interrupted attempt) or
 in a final state is never retried, so a retry or refresh cannot mint a
 duplicate. Any failure leaves the root-only password file as the fallback.
+
+Recovery (renew): only the recorded owner, and only when the link failed,
+expired, or the service no longer offers it (all reveals used, revoked),
+starts a new generation: a new one-use key, and the server seals the same
+stored password again (never a new one). The earlier generation is kept in
+the record's history without its link or revocation token.
+
+Every link asks Secret Share for a 24-hour expiry (TTL) and at most 10
+reveals (REVEAL_LIMIT); the service enforces both (checked against its
+source, 2026-12-01: expiry on every operation, reveals counted in one write
+transaction).
 """
 
 import base64
@@ -42,7 +54,8 @@ SERVICE = "https://secret.vivekshyamm.com"
 REVEAL_LIMIT = 10
 TTL = 86400
 TIMEOUT = 15
-PRIVATE_FILE = "aapanel-secret.enc"
+PRIVATE_FILE = "panel-secret.enc"
+PANELS = ("aapanel", "cyberpanel")
 PLAN_ID_RE = re.compile(r"^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$")
 TOKEN_RE = re.compile(r"^[A-Za-z0-9_-]{43}$")
 LINK_RE = re.compile(r"^https://[A-Za-z0-9.-]+(:[0-9]{1,5})?/#v1\.[A-Za-z0-9_-]{43}\.[A-Za-z0-9_-]{43}$")
@@ -57,6 +70,7 @@ FAILURES = {
     "interrupted": "An earlier attempt was interrupted; no second link was made.",
     "not_delivered": "The server did not return an encrypted password, so no link was made.",
 }
+SERVICE_STATES = {"available", "redeemed", "expired", "revoked", "missing"}
 # A stored expiry (milliseconds) is shown only inside this range.
 EXPIRY_MIN = 1_600_000_000_000
 EXPIRY_MAX = 4_102_444_800_000  # 2100-01-01
@@ -138,7 +152,7 @@ class ShareStore:
 
     # --- steps -----------------------------------------------------------------
 
-    def prepare(self, plan_id, owner, connection, target):
+    def prepare(self, plan_id, owner, connection, target, panel=None):
         """The public key file for this plan's run (made once, reused)."""
 
         with self.lock:
@@ -151,30 +165,92 @@ class ShareStore:
                         and public.is_file() and (folder / "key.pem").is_file()):
                     return public
                 return None  # already used or not this owner's: no new key
-            created = []  # only what this attempt made is removed on failure
-            try:
-                key = rsa.generate_private_key(public_exponent=65537, key_size=3072)
-                for path, data in (
-                        (folder / "key.pem", key.private_bytes(
-                            serialization.Encoding.PEM, serialization.PrivateFormat.PKCS8,
-                            serialization.NoEncryption())),
-                        (public, key.public_key().public_bytes(
-                            serialization.Encoding.PEM, serialization.PublicFormat.SubjectPublicKeyInfo)),
-                        (folder / "record.json", json.dumps(
-                            {"plan_id": plan_id, "owner": owner, "connection": connection, "target": target,
-                             "state": "pending", "created": int(time.time())}).encode())):
-                    self._write_new(path, data)
-                    created.append(path)
-            except BaseException:
-                for path in reversed(created):
-                    path.unlink(missing_ok=True)
-                if not existed:
-                    try:
-                        folder.rmdir()  # only if this attempt made it and it is empty
-                    except OSError:
-                        pass
-                raise
-            return public
+            fresh = {"plan_id": plan_id, "owner": owner, "connection": connection, "target": target,
+                     "state": "pending", "created": int(time.time()), "generation": 1}
+            if panel in PANELS:
+                fresh["panel"] = panel
+            return self._new_keys(folder, fresh, new_record=True, remove_folder=not existed)
+
+    def _new_keys(self, folder, record, new_record, remove_folder=False):
+        """A fresh key pair and the pending record; on any failure only what
+        this attempt wrote is removed."""
+
+        public = folder / "public.pem"
+        created = []
+        try:
+            key = rsa.generate_private_key(public_exponent=65537, key_size=3072)
+            for path, data in (
+                    (folder / "key.pem", key.private_bytes(
+                        serialization.Encoding.PEM, serialization.PrivateFormat.PKCS8,
+                        serialization.NoEncryption())),
+                    (public, key.public_key().public_bytes(
+                        serialization.Encoding.PEM, serialization.PublicFormat.SubjectPublicKeyInfo))):
+                self._write_new(path, data)
+                created.append(path)
+            if new_record:
+                self._write_new(folder / "record.json", json.dumps(record).encode())
+                created.append(folder / "record.json")
+            else:
+                self._replace(folder.name, record)
+        except BaseException:
+            for path in reversed(created):
+                path.unlink(missing_ok=True)
+            if remove_folder:
+                try:
+                    folder.rmdir()  # only if this attempt made it and it is empty
+                except OSError:
+                    pass
+            raise
+        return public
+
+    @staticmethod
+    def status(record, now_ms=None):
+        """What the owner's report shows: ready, expired, failed, pending
+        (being made) or None (no record)."""
+
+        if not isinstance(record, dict):
+            return None
+        state = record.get("state")
+        if state == "ready":
+            expires, link = record.get("expires_at"), record.get("link")
+            if not valid_expiry(expires) or not isinstance(link, str) or not LINK_RE.fullmatch(link):
+                return "failed"  # a malformed record never shows a link
+            now_ms = time.time() * 1000 if now_ms is None else now_ms
+            return "ready" if now_ms < expires else "expired"
+        if state == "failed":
+            return "failed"
+        return "pending" if state in ("pending", "creating") else None
+
+    def renew(self, plan_id, owner, connection=None, still_available=None, now_ms=None):
+        """A new generation for the recorded owner (see the module text).
+        still_available(record) -> bool asks the service about a link that
+        has not expired by the clock. Returns the new public key path;
+        raises ValueError with the reason otherwise."""
+
+        with self.lock:
+            record = self.for_owner(plan_id, owner)
+            if record is None:
+                raise ValueError("Only the user who installed the panel can make a new password link.")
+            state = self.status(record, now_ms)
+            if state == "pending":
+                raise ValueError("A password link is being made for this plan; reload the report in a moment.")
+        if state == "ready" and (still_available is None or still_available(record)):
+            raise ValueError("The current password link still works; use it until it expires.")
+        with self.lock:
+            record = self.for_owner(plan_id, owner)
+            if record is None or self.status(record, now_ms) != state:
+                raise ValueError("The password link changed meanwhile; reload the report.")
+            folder = self._dir(plan_id)
+            for name in ("key.pem", "public.pem"):
+                (folder / name).unlink(missing_ok=True)
+            history = list(record.get("history") or [])[-9:]
+            history.append({"generation": record.get("generation", 1), "state": state,
+                            "reason": record.get("reason"), "expires_at": record.get("expires_at"),
+                            "ended": int(time.time())})
+            fresh = {k: record[k] for k in ("plan_id", "owner", "target", "panel") if k in record}
+            fresh.update(connection=connection, state="pending", created=int(time.time()),
+                         generation=int(record.get("generation", 1)) + 1, history=history)
+            return self._new_keys(folder, fresh, new_record=False)
 
     def complete(self, plan_id, blob):
         """Create the share from the server's encrypted password. Returns the
@@ -216,7 +292,7 @@ class ShareStore:
                 return self._fail(plan_id, record, "invalid")
             with self.lock:
                 record.update(state="ready", link=link, revoke_token=answer["revokeToken"],
-                              expires_at=answer["expiresAt"], reveal_limit=REVEAL_LIMIT)
+                              expires_at=answer["expiresAt"], reveal_limit=REVEAL_LIMIT, ttl=TTL)
                 self._replace(plan_id, record)
             return "ready"
         finally:
@@ -285,6 +361,32 @@ class ShareStore:
                 and valid_expiry(answer.get("expiresAt"), time.time() * 1000)):
             return "invalid", None
         return None, answer
+
+    def remote_state(self, record):
+        """The service's state of a ready link (available, redeemed, expired,
+        revoked, missing), or None when it cannot be asked. Only the link's
+        ID is sent, never its key."""
+
+        link = record.get("link") if isinstance(record, dict) else None
+        if not isinstance(link, str) or not LINK_RE.fullmatch(link) or not self.service.startswith("https://"):
+            return None
+        share_id = link.rsplit("#v1.", 1)[1].split(".")[0]
+        request = urllib.request.Request(f"{self.service}/api/status", data=json.dumps({"id": share_id}).encode(),
+                                         method="POST", headers={"Content-Type": "application/json"})
+        context = self.context or ssl.create_default_context()
+        opener = urllib.request.build_opener(urllib.request.HTTPSHandler(context=context), self._NoRedirect())
+        try:
+            with opener.open(request, timeout=self.timeout) as response:
+                answer = json.loads(response.read(4096)) if response.status == 200 else None
+        except (urllib.error.URLError, ssl.SSLError, OSError, ValueError):
+            return None
+        state = answer.get("state") if isinstance(answer, dict) else None
+        return state if state in SERVICE_STATES else None
+
+    def still_available(self, record):
+        """For renew: a link the service cannot confirm as gone is treated
+        as still working, so no second link is made by mistake."""
+        return self.remote_state(record) in ("available", None)
 
     def for_owner(self, plan_id, user):
         """The record for its recorded owner only (offline), else None."""

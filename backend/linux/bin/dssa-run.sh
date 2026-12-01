@@ -13,6 +13,9 @@
 #   apply TARGET PLAN_FILE PLAN_SHA256        run an approved plan (sudo on the target)
 #   report TARGET PLAN_ID HOST_KEY            fetch the result of an earlier run (sudo)
 #   resume-rollback TARGET PLAN_ID HOST_KEY   roll back an interrupted run (sudo)
+#   share TARGET PLAN_ID HOST_KEY             seal a finished run's panel password again
+#                                             for the owner's new Secret Share link
+#                                             (DSSA_SHARE_PUBKEY_FILE; sudo; never changes it)
 #
 # Host identity (4.34 §5): `plan` reads the key the server presents and
 # binds it into the plan; every later session trusts only that key, so
@@ -414,16 +417,7 @@ cmd_apply() {
 
     # Owner-only Secret Share (web UI): a one-use public key, not a secret.
     local share_pubkey=""
-    if [[ -n "${DSSA_SHARE_PUBKEY_FILE:-}" ]]; then
-        if [[ -f "$DSSA_SHARE_PUBKEY_FILE" && ! -L "$DSSA_SHARE_PUBKEY_FILE" ]] &&
-           (( $(stat -c %s -- "$DSSA_SHARE_PUBKEY_FILE") <= 4096 )); then
-            share_pubkey="$(cat -- "$DSSA_SHARE_PUBKEY_FILE")"
-        fi
-        [[ "$(head -n 1 <<< "$share_pubkey")" == "-----BEGIN PUBLIC KEY-----" &&
-           "$(tail -n 1 <<< "$share_pubkey")" == "-----END PUBLIC KEY-----" ]] &&
-            ! sed '1d;$d' <<< "$share_pubkey" | grep -q '[^A-Za-z0-9+/=]' ||
-            die 2 "The Secret Share public key is not a valid key file. Nothing was run."
-    fi
+    share_pubkey="$(share_public_key)" || exit 2
     {
         engine_bundle
         printf 'DSSA_PLAN_ID=%q\n' "$plan_id"
@@ -449,6 +443,43 @@ cmd_apply() {
     audit run.completed "$( ((rc == 0)) && echo success || { ((rc == 255)) && echo unknown || { ((rc == 5)) && echo not_run || echo failed; }; })" \
         "$rc" "$(jq -cn --arg p "$plan_id" '{plan_id: $p}')" ||
         echo "ERROR: Outcome audit recording failed; inspect the server before retrying." >&2
+    exit "$rc"
+}
+
+# The web UI's one-use Secret Share public key (DSSA_SHARE_PUBKEY_FILE), or
+# nothing when none is given. Exits on a malformed key file.
+share_public_key() {
+    local key=""
+    [[ -n "${DSSA_SHARE_PUBKEY_FILE:-}" ]] || return 0
+    if [[ -f "$DSSA_SHARE_PUBKEY_FILE" && ! -L "$DSSA_SHARE_PUBKEY_FILE" ]] &&
+       (( $(stat -c %s -- "$DSSA_SHARE_PUBKEY_FILE") <= 4096 )); then
+        key="$(cat -- "$DSSA_SHARE_PUBKEY_FILE")"
+    fi
+    [[ "$(head -n 1 <<< "$key")" == "-----BEGIN PUBLIC KEY-----" &&
+       "$(tail -n 1 <<< "$key")" == "-----END PUBLIC KEY-----" ]] &&
+        ! sed '1d;$d' <<< "$key" | grep -q '[^A-Za-z0-9+/=]' ||
+        die 2 "The Secret Share public key is not a valid key file. Nothing was run."
+    printf '%s\n' "$key"
+}
+
+cmd_share() {
+    # An owner's new Secret Share link for a finished run's panel password:
+    # read and sealed on the server, never changed there.
+    [[ $# -eq 3 ]] || usage
+    local plan_id="$2" key="$3" pub rc=0
+    resolve_target "$1"
+    [[ "$plan_id" =~ $PLAN_ID_RE && "$key" =~ $HOST_KEY_RE ]] || die 2 "Invalid plan ID or host key."
+    pub="$(share_public_key)" || exit 2
+    [[ -n "$pub" ]] || die 2 "No Secret Share public key was given. Nothing was run."
+    pin_host_key "$key"
+    {
+        engine_bundle
+        printf 'DSSA_PLAN_ID=%q\n' "$plan_id"
+        printf 'DSSA_SHARE_PUBKEY=%q\n' "$pub"
+        printf '%s\n' 'rm -f -- "$0"' 'runner_share "$DSSA_PLAN_ID" "$DSSA_SHARE_PUBKEY"'
+    } > "$WORK/share-bundle.sh"
+    bash -n "$WORK/share-bundle.sh" || die 2 "Generated bundle failed a syntax check."
+    run_as_root "$WORK/share-bundle.sh" share "$plan_id" || rc=$?
     exit "$rc"
 }
 
@@ -488,5 +519,6 @@ case "$command" in
     apply) cmd_apply "$@" ;;
     report) cmd_remote_simple report "$@" ;;
     resume-rollback) cmd_remote_simple resume "$@" ;;
+    share) cmd_share "$@" ;;
     *) usage ;;
 esac

@@ -315,7 +315,12 @@ class FrontendIntegrationTests(FrontendBase):
         with self.plan_scenario(self.stored_plan(), passed, approver="alice"):
             self.assertIn("Resume rollback", self.assert_plan_parity(cookie, "started"))
         with self.plan_scenario(self.stored_plan(), passed, already={"status": "completed", "outcomes": "nginx: <installed>"}):
-            self.assertIn("Already run", self.assert_plan_parity(cookie, "already run"))
+            # A plan that ran shows its saved report and the owner's password
+            # link: the Python page's until step 7, forwarded unchanged.
+            response, body = self.request("GET", f"/plans/{self.PLAN_ID}", cookie=cookie)
+            self.assertEqual(response.getheader("X-DSSA-Served-By"), "pages")
+            self.assertIn("Already run", body)
+            self.assertIn("Saved run report", body)
         with self.plan_scenario(self.stored_plan(), passed), \
                 mock.patch.object(self.app, "historical", return_value=True), \
                 mock.patch.object(self.app, "plan_owners", {self.PLAN_ID: {"owner": "alice", "target": "web1", "connection": None}}), \

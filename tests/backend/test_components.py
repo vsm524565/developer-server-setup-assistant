@@ -127,8 +127,10 @@ class ComponentServer(FakeServer):
 
     def bash(self, body, with_root=True):
         hooks = ROOT / "backend/linux/engine/hooks/components.sh"
+        cyberpanel = ROOT / "backend/linux/engine/hooks/cyberpanel.sh"
         plan = ROOT / "backend/linux/engine/plan.sh"
-        prelude = (f"source {shlex.quote(str(hooks))}\nsource {shlex.quote(str(plan))}\n"
+        prelude = (f"source {shlex.quote(str(hooks))}\nsource {shlex.quote(str(cyberpanel))}\n"
+                   f"source {shlex.quote(str(plan))}\n"
                    f"DSSA_TEMPLATE_BUNDLE={shlex.quote(template_bundle())}\n")
         return super().bash(prelude + body, with_root)
 
