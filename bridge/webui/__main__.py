@@ -3,9 +3,15 @@
   init      create the private state folder and the master's SSH key
             (~/.ssh/dssa_master_ed25519, ed25519, no passphrase: it is the
             key the master logs in to servers with; keep the master secure)
-  adduser   add a web UI user (password asked twice on this terminal)
+  adduser   add a web UI user, or reset one's password (asked twice on this
+            terminal); the user must choose a new password at first sign-in
+  deluser   remove a web UI user; their open sessions end
+  users     list the web UI users
   serve     --host 0.0.0.0 --port 8443 --cert FULLCHAIN.pem --key KEY.pem
-            (plain HTTP only with --host 127.0.0.1, behind a reverse proxy)
+            (plain HTTP only with --host 127.0.0.1, behind a reverse proxy).
+            Release mode by default: no lab servers, no draft components.
+            --testing: lab servers and the lab-only draft gate (lab use only)
+  version   print the DSSA version
   plan-owners [--dry-run]
             record who owns plans made on temporary servers before ownership
             records existed (serve also does this when it starts); --dry-run
@@ -23,12 +29,13 @@ from pathlib import Path
 
 from bridge.webui.app import App, Config, serve
 from bridge.webui.auth import AuthError, Users
+from bridge.webui.version import VERSION
 
 
 def config(args):
     home = Path(os.environ.get("DSSA_WEBUI_HOME") or Path.home() / ".config/dssa-webui")
     return Config(home, definitions_dir=os.environ.get("DSSA_DEFINITIONS_DIR") or None,
-                  master_key=getattr(args, "master_key", None))
+                  master_key=getattr(args, "master_key", None), testing=getattr(args, "testing", False))
 
 
 def main(argv=None):
@@ -45,9 +52,14 @@ def main(argv=None):
     srv.add_argument("--cert")
     srv.add_argument("--key")
     srv.add_argument("--master-key")
+    srv.add_argument("--testing", action="store_true")
+    sub.add_parser("version")
     owners = sub.add_parser("plan-owners")
     owners.add_argument("--dry-run", action="store_true")
     args = parser.parse_args(argv)
+    if args.command == "version":
+        print(VERSION)
+        return 0
     cfg = config(args)
 
     if args.command == "init":
@@ -68,8 +80,9 @@ def main(argv=None):
             if first != getpass.getpass("Again: "):
                 print("The passwords differ; nothing changed.", file=sys.stderr)
                 return 2
-            users.add(args.name, first)
-            print(f"Added {args.name}.")
+            existed = args.name in users.names()
+            users.add(args.name, first, must_change=True)
+            print(f"{'Reset' if existed else 'Added'} {args.name}; they choose a new password at first sign-in.")
             return 0
         if args.command == "deluser":
             users.remove(args.name)

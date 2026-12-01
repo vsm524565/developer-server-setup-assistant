@@ -91,7 +91,7 @@
     },
     {
       "variant_id": "apt-ubuntu26",
-      "support": "draft",
+      "support": "supported",
       "platform": {
         "package_manager": "apt",
         "os": [
@@ -173,7 +173,7 @@
     },
     {
       "variant_id": "dnf-os-repository",
-      "support": "draft",
+      "support": "supported",
       "platform": {
         "package_manager": "dnf"
       },

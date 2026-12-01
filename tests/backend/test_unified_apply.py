@@ -1343,7 +1343,8 @@ class WebFlowTests(Lab):
         home.mkdir(mode=0o700)
         shutil.copy(self.inventory, home / "inventory.json")
         (home / "inventory.json").chmod(0o600)
-        self.app = App(Config(home, definitions_dir=str(self.defs)))
+        # Testing mode: these flows use a lab server and a draft (2026-12-01).
+        self.app = App(Config(home, definitions_dir=str(self.defs), testing=True))
         self.target = mock.patch.object(self.app, "host_of", return_value=HOST)
         self.target.start()
         self.addCleanup(self.target.stop)

@@ -3,8 +3,9 @@ owner split, and no undo where the vendor has none (docs/design/panels.md).
 The vendor installers are mocked scripts served by the mocked curl.
 
 The ten cases, one test each:
-  1. every panel plans INSTALL (action REVIEW: draft) on a supported, fresh
-     server, with details {"panel", "reversible": false} and the
+  1. every panel plans INSTALL on a supported, fresh server (action INSTALL
+     since the grouped promotion, 2026-12-01; REVIEW for the held drafts:
+     aapanel's broad fallbacks and cyberpanel), with details {"panel", "reversible": false} and the
      "Not reversible" reason; hestia/cloudpanel have no dnf variant (BLOCKED)
   2. fresh-server blocks: a web/db/mail package installed; a non-empty
      install record; another panel's folder present; too little RAM; too
@@ -109,6 +110,12 @@ printf '%s\\n' "$r"; exit $rc""")
         return path.read_text() if path.exists() else ""
 
 
+# Held as draft by the grouped promotion (2026-12-01): on these hosts
+# (Ubuntu 24.04, AlmaLinux 10.0) aaPanel selects its broad apt/dnf
+# fallbacks, and every CyberPanel variant stays draft.
+HELD_DRAFT_PANELS = ("aapanel", "cyberpanel")
+
+
 class PlanTests(PanelServer):
 
     def test_1_every_panel_plans_install_on_a_fresh_supported_server(self):
@@ -121,7 +128,9 @@ class PlanTests(PanelServer):
                         self.assertEqual(entry["decision"], "BLOCKED", "Debian/Ubuntu only")
                         continue
                     self.assertEqual(entry["decision"], "INSTALL", entry["reasons"])
-                    self.assertEqual(entry["action"], "REVIEW", "draft until the lab run")
+                    held = panel in HELD_DRAFT_PANELS
+                    self.assertEqual((entry["support"], entry["action"]),
+                                     ("draft", "REVIEW") if held else ("supported", "INSTALL"))
                     expected_details = {"panel": panel, "reversible": False}
                     if manager == "dnf" and panel == "aapanel":
                         dnf_variant = next(v for v in load(panel)["variants"]

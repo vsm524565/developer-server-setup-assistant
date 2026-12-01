@@ -8,7 +8,7 @@
   "variants": [
     {
       "variant_id": "apt-os-repository",
-      "support": "draft",
+      "support": "supported",
       "platform": {
         "package_manager": "apt"
       },
@@ -56,7 +56,7 @@
     },
     {
       "variant_id": "dnf-epel",
-      "support": "draft",
+      "support": "supported",
       "platform": {
         "package_manager": "dnf"
       },

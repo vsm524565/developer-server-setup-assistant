@@ -194,7 +194,7 @@
     },
     {
       "variant_id": "ubuntu26-vendor",
-      "support": "draft",
+      "support": "supported",
       "platform": {
         "package_manager": "apt",
         "os": [
@@ -380,7 +380,7 @@
     },
     {
       "variant_id": "el10-vendor",
-      "support": "draft",
+      "support": "supported",
       "platform": {
         "package_manager": "dnf",
         "os": [

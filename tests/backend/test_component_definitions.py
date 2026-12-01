@@ -99,7 +99,7 @@ class RepositoryDefinitionTests(unittest.TestCase):
 
         self.assertEqual(sorted(self.definitions), expected)
 
-    def test_git_and_docker_are_supported_nginx_is_draft(self):
+    def test_support_follows_the_grouped_promotion(self):
         # Docker became supported after the owner's lab run (4.34).
         support = {
             definition.component_id: {v.support for v in definition.variants}
@@ -110,16 +110,18 @@ class RepositoryDefinitionTests(unittest.TestCase):
         # the owner's lab run on all six VMs (2026-11-18).
         self.assertEqual(support["docker"], {"supported"})
         self.assertEqual(support["docker_compose"], {"supported"})
-        self.assertEqual(support["nginx"], {"draft"})
-        # Batch 1 web UI beta promotions (2026-11-30): exact releases only;
-        # each keeps at least one draft variant for untested releases.
-        # aaPanel: AlmaLinux 10.3 only (2026-11-30), after the visible Web UI acceptance.
-        partial = {"aapanel", "caddy", "mongodb", "mysql", "openlitespeed", "php82", "php83", "php84"}
+        # Grouped promotion (2026-12-01, promotion-matrix.json): every
+        # variant is supported except five held drafts. aaPanel keeps its
+        # broad apt/dnf fallbacks draft (AlmaLinux 10.3 stays supported),
+        # MongoDB keeps Debian 12 draft, and CyberPanel stays draft.
+        partial = {"aapanel", "mongodb"}
+        draft_only = {"cyberpanel"}
         for component in partial:
             self.assertEqual(support[component], {"supported", "draft"}, component)
-        # Every other components-phase definition stays draft until its lab run.
-        for component in set(support) - {"git", "docker", "docker_compose"} - partial:
+        for component in draft_only:
             self.assertEqual(support[component], {"draft"}, component)
+        for component in set(support) - partial - draft_only:
+            self.assertEqual(support[component], {"supported"}, component)
 
     def test_git_and_nginx_match_on_package_manager_only(self):
         for component_id in ("git", "nginx"):

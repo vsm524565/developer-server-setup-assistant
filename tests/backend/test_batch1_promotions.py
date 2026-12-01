@@ -1,9 +1,10 @@
 """Batch 1 support promotions from the Web UI beta (2026-11-30).
 
-Evidence: docs/testing/webui-beta-release-handoff.md. Only the tested
-releases became supported; neighbouring releases keep their draft
-fallback or stay blocked, and a draft still installs only when the plan
-explicitly allows drafts (lab targets).
+Evidence: docs/testing/webui-beta-release-handoff.md. The grouped
+promotion (2026-12-01, grouped-promotion-review/promotion-matrix.json)
+then promoted the former draft fallbacks below. Unlisted releases stay
+blocked, and a remaining draft (MongoDB Debian 12) still installs only
+when the plan explicitly allows drafts (lab targets).
 """
 
 import json
@@ -26,8 +27,7 @@ SUPPORTED = (
     ("openlitespeed", "dnf", "rocky", "10.2", "rocky102-vendor"),
     ("mysql", "apt", "ubuntu", "22.04", "apt-ubuntu"),
     ("mysql", "apt", "ubuntu", "24.04", "apt-ubuntu"),
-)
-DRAFT = (
+    # Former draft fallbacks, promoted by the grouped promotion (2026-12-01).
     ("caddy", "apt", "ubuntu", "26.04", "ubuntu26-vendor"),
     ("caddy", "dnf", "rocky", "10.2", "el10-vendor"),
     ("mongodb", "apt", "ubuntu", "22.04", "ubuntu22-vendor"),
@@ -40,6 +40,10 @@ DRAFT = (
     ("openlitespeed", "dnf", "almalinux", "10.2", "el10-vendor"),
     ("openlitespeed", "apt", "ubuntu", "24.04", "ubuntu24-vendor"),
     ("mysql", "apt", "ubuntu", "26.04", "apt-ubuntu26"),
+)
+# Held by the grouped promotion: no Debian 12 lab run for its repository.
+DRAFT = (
+    ("mongodb", "apt", "debian", "12", "debian12-vendor"),
 )
 BLOCKED = (
     ("mysql", "apt", "ubuntu", "25.04"),
@@ -62,7 +66,7 @@ class Batch1PlanTests(ComponentServer):
                                  (variant, "supported", "INSTALL", "INSTALL"), entry["reasons"])
                 self.assertNotIn("draft", " ".join(entry["reasons"]))
 
-    def test_untested_releases_keep_their_draft_fallback(self):
+    def test_held_release_keeps_its_draft_fallback(self):
         for component, manager, os_id, version, variant in DRAFT:
             with self.subTest(component=component, os=os_id, version=version):
                 entry = self.check_plan(component, manager, os_id, version)
@@ -86,15 +90,15 @@ class Batch1PlanTests(ComponentServer):
                          [{"id": "almalinux", "versions": ["10"]}, {"id": "rocky", "versions": ["10"]}])
         rocky.pop("variant_id"), el10.pop("variant_id")
         self.assertEqual(rocky.pop("support"), "supported")
-        self.assertEqual(el10.pop("support"), "draft")
+        self.assertEqual(el10.pop("support"), "supported")
         self.assertEqual(rocky, el10)
 
-    def test_mysql_ubuntu26_draft_differs_only_in_scope(self):
+    def test_mysql_ubuntu26_differs_only_in_scope(self):
         variants = {v["variant_id"]: v for v in load("mysql")["variants"]}
         main, u26 = dict(variants["apt-ubuntu"]), dict(variants["apt-ubuntu26"])
         self.assertEqual(main.pop("platform")["os"], [{"id": "ubuntu", "versions": ["22.04", "24.04"]}])
         self.assertEqual(u26.pop("platform")["os"], [{"id": "ubuntu", "versions": ["26.04"]}])
-        self.assertEqual((main.pop("support"), u26.pop("support")), ("supported", "draft"))
+        self.assertEqual((main.pop("support"), u26.pop("support")), ("supported", "supported"))
         main.pop("variant_id"), u26.pop("variant_id")
         self.assertEqual(main, u26)
 
@@ -116,14 +120,8 @@ apply_component {PLAN_A} {manager} {shlex.quote(definition)} {variant}""")
         self.assertIn(f"Variant {variant} is a draft; installation is not allowed.", result.stderr)
         self.assertEqual(self.read("packages.json"), before)
 
-    def test_openlitespeed_el10_draft_refused_on_rocky_10_3(self):
-        self.refused("openlitespeed", "dnf", "rocky", "10.3", "el10-vendor")
-
-    def test_mysql_ubuntu26_draft_refused(self):
-        self.refused("mysql", "apt", "ubuntu", "26.04", "apt-ubuntu26")
-
-    def test_caddy_ubuntu26_draft_refused(self):
-        self.refused("caddy", "apt", "ubuntu", "26.04", "ubuntu26-vendor")
+    def test_mongodb_debian12_draft_refused(self):
+        self.refused("mongodb", "apt", "debian", "12", "debian12-vendor")
 
     def passes_gate(self, component, manager, os_id, version, variant):
         self.os(os_id, version)
@@ -137,3 +135,11 @@ apply_component {PLAN_A} {manager} {shlex.quote(definition)} {variant}""")
 
     def test_mysql_ubuntu22_passes_draft_gate(self):
         self.passes_gate("mysql", "apt", "ubuntu", "22.04", "apt-ubuntu")
+
+    def test_former_drafts_pass_draft_gate(self):
+        for args in (("openlitespeed", "dnf", "rocky", "10.3", "el10-vendor"),
+                     ("mysql", "apt", "ubuntu", "26.04", "apt-ubuntu26"),
+                     ("caddy", "apt", "ubuntu", "26.04", "ubuntu26-vendor")):
+            with self.subTest(args=args):
+                self.setUp()  # a fresh server (and transaction) for each
+                self.passes_gate(*args)

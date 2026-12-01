@@ -1,4 +1,4 @@
-"""Local-fixture coverage for the draft Caddy Copr EL10 repository."""
+"""Local-fixture coverage for the Caddy Copr EL10 repository (supported 2026-12-01)."""
 import copy
 import json
 import shlex
@@ -67,11 +67,11 @@ apply_component {PLAN_A} dnf {definition} el10-vendor true
         self.assertFalse((self.root / "etc/pki/rpm-gpg/caddy-copr.asc").exists())
         self.assertFalse((self.state / "rpm_keys.json").exists(), "no key import occurred")
 
-    def test_el10_releases_still_select_draft_review(self):
+    def test_el10_releases_select_supported_install(self):
         for os_id in ("rocky", "almalinux"):
             for version in ("10", "10.0", "10.2", "10.3", "10.4"):
                 with self.subTest(os=os_id, version=version):
                     self.os(os_id, version)
                     entry = self.plan("caddy", "dnf")
                     self.assertEqual((entry["variant_id"], entry["support"], entry["decision"], entry["action"]),
-                                     ("el10-vendor", "draft", "INSTALL", "REVIEW"))
+                                     ("el10-vendor", "supported", "INSTALL", "INSTALL"))

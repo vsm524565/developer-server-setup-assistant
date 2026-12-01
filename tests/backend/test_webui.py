@@ -67,7 +67,11 @@ class AuthTests(unittest.TestCase):
 
 
 class HttpBase(unittest.TestCase):
-    """The real handler on 127.0.0.1, plain HTTP (as behind a reverse proxy)."""
+    """The real handler on 127.0.0.1, plain HTTP (as behind a reverse proxy).
+    TESTING: these tests run the web UI in testing mode (lab servers and the
+    lab-only draft gate); release mode is covered in test_webui_release."""
+
+    TESTING = True
 
     @staticmethod
     def stored(plan):
@@ -77,7 +81,7 @@ class HttpBase(unittest.TestCase):
     def setUp(self):
         self.tmp = tempfile.TemporaryDirectory()
         self.addCleanup(self.tmp.cleanup)
-        self.config = Config(Path(self.tmp.name) / "webui")
+        self.config = Config(Path(self.tmp.name) / "webui", testing=self.TESTING)
         # App() looks at stored plans when it starts: never the real state folder.
         patcher = mock.patch.dict(os.environ, {"XDG_STATE_HOME": str(Path(self.tmp.name) / "state")})
         patcher.start()
@@ -301,14 +305,18 @@ class WorkspaceCatalogTests(HttpBase):
         form = self.plan_form(body)
         self.assertIn("Selected (<span id=\"sel-count\" tabindex=\"-1\">0</span>)", form)
         self.assertEqual(re.findall(r'name="operation" value="(\w+)"', form), ["install", "adopt", "update", "remove"])
-        response, body = self.request("GET", "/servers/ubuntu24/apps?app=nginx&sel=nginx", cookie=cookie)
+        # CyberPanel stays draft after the grouped promotion (2026-12-01).
+        response, body = self.request("GET", "/servers/ubuntu24/apps?app=cyberpanel&sel=cyberpanel", cookie=cookie)
         form = self.plan_form(body)
-        self.assertIn('<li>Nginx</li>', form)
-        self.assertIn('id="chosen-hint" data-id="nginx">In your selection.', body,
+        self.assertIn('<li>CyberPanel (OpenLiteSpeed)</li>', form)
+        self.assertIn('id="chosen-hint" data-id="cyberpanel">In your selection.', body,
                       "the script keeps this in step with the checkbox")
-        self.assertRegex(body, r'value="nginx" [^>]*checked>')
+        self.assertRegex(body, r'value="cyberpanel" [^>]*checked>')
         self.assertIn('<div id="draft-choice"><label><input type="checkbox" name="allow_draft"', form,
                       "draft on a lab server")
+        # A promoted application offers no draft choice.
+        response, body = self.request("GET", "/servers/ubuntu24/apps?app=nginx&sel=nginx", cookie=cookie)
+        self.assertIn('<div id="draft-choice" hidden>', self.plan_form(body))
         self.assertIn('value="install" data-needs="0" required checked', form)
 
     def test_selection_survives_filtering_and_choosing_a_row(self):
@@ -391,10 +399,11 @@ class WorkspaceCatalogTests(HttpBase):
     def test_drafts_are_never_allowed_off_lab_or_for_other_operations(self):
         cookie = self.login()
         token = self.csrf(cookie)
-        with mock.patch("bridge.components.run.make_plan", return_value=(b"{}", self.plan(["nginx"], []))) as make, \
+        # CyberPanel: a held draft since the grouped promotion (2026-12-01).
+        with mock.patch("bridge.components.run.make_plan", return_value=(b"{}", self.plan(["cyberpanel"], []))) as make, \
              mock.patch("bridge.components.run.save_plan"):
-            self.request("POST", "/servers/prod1/plan", f"csrf={token}&component=nginx&operation=install&allow_draft=1", cookie)
-            self.request("POST", "/servers/ubuntu24/plan", f"csrf={token}&component=nginx&operation=remove&allow_draft=1", cookie)
+            self.request("POST", "/servers/prod1/plan", f"csrf={token}&component=cyberpanel&operation=install&allow_draft=1", cookie)
+            self.request("POST", "/servers/ubuntu24/plan", f"csrf={token}&component=cyberpanel&operation=remove&allow_draft=1", cookie)
         self.assertEqual([c.args[2] for c in make.call_args_list], [False, False])
 
     def test_several_applications_make_one_plan(self):

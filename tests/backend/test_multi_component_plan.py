@@ -9,6 +9,7 @@ with the 4.30 single-component planner.
 import copy
 import json
 import shlex
+import shutil
 import subprocess
 import tempfile
 import unittest
@@ -371,9 +372,22 @@ class RealDefinitionParityTests(unittest.TestCase):
         # Legacy eligible == every action INSTALL or SKIP.
         document = plan(DEFINITIONS, ["git"], installed=("git",))
         self.assertEqual(document["held"], [])
-        document = plan(DEFINITIONS, ["git", "nginx"], installed=("git",))
+        # nginx is supported since the grouped promotion (2026-12-01); a draft
+        # copy keeps the held case (draft INSTALL plans as REVIEW).
+        with tempfile.TemporaryDirectory() as base:
+            directory = Path(base) / "components"
+            directory.mkdir()
+            shutil.copytree(DEFINITIONS.parent / "templates", Path(base) / "templates")
+            nginx = json.loads((DEFINITIONS / "nginx.json").read_text())
+            for variant in nginx["variants"]:
+                variant["support"] = "draft"
+            write_definitions(directory, [json.loads((DEFINITIONS / "git.json").read_text()), nginx])
+            document = plan(directory, ["git", "nginx"], installed=("git",))
         self.assertEqual(document["runnable"], ["git"])
         self.assertEqual([h["component"] for h in document["held"]], ["nginx"])
+        document = plan(DEFINITIONS, ["git", "nginx"], installed=("git",))
+        self.assertEqual(document["runnable"], ["git", "nginx"], "the supported nginx is runnable")
+        self.assertEqual(document["held"], [])
 
     def test_repository_definitions_load_with_digests_matching_backend(self):
         load_component_definitions()

@@ -167,10 +167,11 @@ def collision_message(kind, name, expires=None):
 INVALID_NAME = "Invalid server name (lower case letters, digits, _ and -)."
 
 
-def render_add_form(csrf_field, values=None, error=None):
+def render_add_form(csrf_field, values=None, error=None, lab_choice=True):
     """Add server, with non-secret fields kept after an error. Never takes
     or shows a password. error is trusted HTML from collision_message, or
-    plain text that is escaped here."""
+    plain text that is escaped here. lab_choice: the "lab server" box, in
+    testing mode only (a release has no lab servers, 2026-12-01)."""
 
     v = values or {}
     invalid = ' aria-invalid="true" aria-describedby="name-error"' if error else ""
@@ -184,8 +185,8 @@ def render_add_form(csrf_field, values=None, error=None):
             f'<label>Port <input name="port" type="number" value="{esc(v.get("port") or 22)}" min="1" '
             f'max="65535"></label>'
             f'<label>SSH user <input name="user" required value="{esc(v.get("user"))}"></label>'
-            f'<label><input type="checkbox" name="lab" value="1"{lab}> lab server</label>'
-            f'<label><input type="checkbox" name="save" value="1"{save}> Save this server for future use</label>'
+            + (f'<label><input type="checkbox" name="lab" value="1"{lab}> lab server</label>' if lab_choice else '')
+            + f'<label><input type="checkbox" name="save" value="1"{save}> Save this server for future use</label>'
             '<p class="hint">Not saved: DSSA installs a key for this setup only. It stops working after '
             '60 minutes, and DSSA removes it after a successful run, when you sign out or end access. '
             'Nothing is added to Saved servers.</p>'

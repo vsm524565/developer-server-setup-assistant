@@ -15,8 +15,9 @@ from tests.backend.test_journal_rollback import MOCK, PLAN_A
 
 UBUNTU = {"ubuntu22-vendor": "22.04", "ubuntu24-vendor": "24.04", "ubuntu26-vendor": "26.04"}
 LSWS = ("debian13-vendor", "rocky102-vendor", "el10-vendor")
-SUPPORT = {"ubuntu22-vendor": "draft", "ubuntu24-vendor": "draft", "ubuntu26-vendor": "draft",
-           "debian13-vendor": "draft", "rocky102-vendor": "supported", "el10-vendor": "draft"}
+# All supported since the grouped promotion (2026-12-01).
+SUPPORT = {"ubuntu22-vendor": "supported", "ubuntu24-vendor": "supported", "ubuntu26-vendor": "supported",
+           "debian13-vendor": "supported", "rocky102-vendor": "supported", "el10-vendor": "supported"}
 REFUSAL = "Failed to enable unit: Refusing to operate on alias name or linked unit file: lsws.service"
 
 
@@ -39,13 +40,13 @@ class DefinitionTests(components.ComponentServer):
         for variant_id in LSWS:
             self.assertEqual({u for _, u in units(found[variant_id])}, {"lsws.service"}, variant_id)
 
-    def test_ubuntu_releases_still_select_their_draft_variants(self):
+    def test_ubuntu_releases_select_their_supported_variants(self):
         for variant_id, version in UBUNTU.items():
             with self.subTest(version=version):
                 self.os("ubuntu", version)
                 entry = self.plan("openlitespeed", "apt")
                 self.assertEqual((entry["variant_id"], entry["support"], entry["action"]),
-                                 (variant_id, "draft", "REVIEW"))
+                                 (variant_id, "supported", "INSTALL"))
 
 
 class UbuntuServiceTests(components.ComponentServer):

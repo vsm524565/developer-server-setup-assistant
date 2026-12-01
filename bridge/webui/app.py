@@ -41,6 +41,8 @@ from bridge.components.approval import (
 )
 from bridge.components.loader import load_component_definitions
 from bridge.components.risk import risky_steps
+from bridge.webui import account_view
+from bridge.webui.version import VERSION
 from bridge.webui import enrol as enrolment
 from bridge.webui.auth import AuthError, Sessions, Users
 from bridge.webui import pending_cleanup_view as cleanup_view
@@ -81,8 +83,12 @@ def esc(value):
 class Config:
     """Paths the web UI uses. Everything private lives under ``home``."""
 
-    def __init__(self, home, definitions_dir=None, master_key=None, known_hosts=None):
+    def __init__(self, home, definitions_dir=None, master_key=None, known_hosts=None, testing=False):
         self.home = Path(home)
+        # Release (the default, owner decision 2026-12-01): no lab servers and
+        # no draft components anywhere in the web UI. Testing (serve
+        # --testing) keeps the lab flag and the lab-only draft gate.
+        self.testing = bool(testing)
         self.users = self.home / "users.json"
         self.inventory = self.home / "inventory.json"
         self.audit = self.home / "audit.jsonl"
@@ -1080,6 +1086,18 @@ class App:
                 return entry
         raise KeyError(f"No saved server named {target}.")
 
+    def drop_pending_of(self, user):
+        """Forget the user's host-key scans awaiting confirmation: a password
+        change ends their sessions, so a scan started before it must not be
+        confirmed after it (review 2026-12-01)."""
+        with self.lock:
+            for token in [k for k, v in self.pending.items() if v.get("by") == user]:
+                del self.pending[token]
+
+    def lab(self, entry):
+        """A lab server: only in testing mode; release has no lab servers."""
+        return self.config.testing and bool(entry.get("lab"))
+
     def catalog(self):
         """[{id, name, description, category, label, draft, panels}] sorted by
         category label, then name. panels: "any" or the panel IDs that own the
@@ -1087,6 +1105,8 @@ class App:
 
         out = []
         for cid, definition in load_component_definitions(self.config.definitions_dir).items():
+            if not self.config.testing and all(v.support == "draft" for v in definition.variants):
+                continue  # release: draft-only components are not offered at all
             owners = [v.conflicts.panels for v in definition.variants]
             panels = "any" if "any" in owners else sorted({p for o in owners for p in o})
             out.append({"id": cid, "name": definition.display_name, "description": definition.description,
@@ -1133,7 +1153,16 @@ class App:
         else:
             host, access = self.host_of(target), self.access(target)
         keys = known_host_fingerprints(host, **access)
-        return plan_bytes, plan, path, keys, preflight_plan(plan_bytes, keys, definitions_dir=self.config.definitions_dir)
+        check = preflight_plan(plan_bytes, keys, definitions_dir=self.config.definitions_dir)
+        if self.release_refuses(plan):
+            check = {**check, "passed": False, "verification_only": False, "requires_approval": False,
+                     "release_refused": True, "issues": [*check["issues"], TESTING_PLAN_REFUSED]}
+        return plan_bytes, plan, path, keys, check
+
+    def release_refuses(self, plan):
+        """A plan made in testing mode with drafts allowed never runs in a
+        release (review 2026-12-01): no approval, no apply."""
+        return not self.config.testing and bool(plan.get("allow_draft"))
 
     # --- operations -------------------------------------------------------------
 
@@ -1144,6 +1173,10 @@ class App:
             raise ValueError("Choose at least one server.")
         if not components or not all(COMPONENT_RE.fullmatch(c) for c in components):
             raise ValueError("Choose at least one component.")
+        if not self.config.testing:
+            allow_draft = False
+            if set(components) - {a["id"] for a in self.catalog()}:
+                raise ValueError("Unknown application.")
         for target in targets:
             self.require_owner(user, target)
         plan_ids = []
@@ -1200,7 +1233,7 @@ class App:
         known = {a["id"] for a in self.catalog()}
         if any(c not in known for c in components):
             raise ValueError("Unknown application.")
-        allow_draft = allow_draft and bool(entry.get("lab")) and operation == "install"
+        allow_draft = allow_draft and self.lab(entry) and operation == "install"
         plan_id = self.make_plans(user, [target], list(components), operation, False, allow_draft)[0]
         with self.lock:
             self.records.pop(target, None)
@@ -1211,6 +1244,8 @@ class App:
 
         with self.bound_action(user, plan_id) as action:
             plan_bytes, plan, _, keys, check = self.check(plan_id, action)
+            if check.get("release_refused"):
+                raise ApprovalError(TESTING_PLAN_REFUSED)
             if check["verification_only"]:
                 return None
             for name, _what, _warnings in risky_steps(plan, include_drafts=True):
@@ -1280,6 +1315,8 @@ class App:
         with self.bound_action(user, plan_id) as action:
             target = action.target
             plan_bytes, plan, path, keys, check = self.check(plan_id, action)
+            if check.get("release_refused"):
+                raise ApprovalError(f"Apply refused: {TESTING_PLAN_REFUSED}")
             if not check["passed"] and not check["requires_approval"]:
                 raise ApprovalError("Apply refused: the plan failed its checks.", check["issues"])
             if not check["verification_only"]:
@@ -1495,14 +1532,16 @@ def page(title, body, session=None):
     nav = ""
     if session:
         nav = (f'<nav aria-label="Workspace"><a href="/">Workspace</a> <a href="/servers">Saved servers</a> '
-               f'<a href="/servers/add">Add server</a> <a href="/jobs">Runs</a> <span class="user">{esc(session["user"])}</span>'
+               f'<a href="/servers/add">Add server</a> <a href="/jobs">Runs</a> <span class="user">{esc(session["user"])}</span> '
+               f'<a href="{account_view.PATH}">Change password</a>'
                f'<form method="post" action="/logout" class="inline">{csrf(session)}'
                f'<button>Log out</button></form></nav>')
     return (f'<!doctype html><html lang="en"><head><meta charset="utf-8">'
             f'<meta name="viewport" content="width=device-width, initial-scale=1">'
             f'<title>{esc(title)} · DSSA</title><link rel="stylesheet" href="/static/style.css">'
             f'<script src="/static/app.js" defer></script></head>'
-            f'<body>{nav}<main><h1>{esc(title)}</h1>{body}</main></body></html>')
+            f'<body>{nav}<main><h1>{esc(title)}</h1>{body}</main>'
+            f'<footer class="hint">DSSA {esc(VERSION)}</footer></body></html>')
 
 
 def search_text(app):
@@ -1544,12 +1583,27 @@ def csrf(session):
     return f'<input type="hidden" name="csrf" value="{esc(session["csrf"])}">'
 
 
-def plan_table(plan):
+RELEASE_UNAVAILABLE = "Not available for this OS in this release."
+TESTING_PLAN_REFUSED = "This plan was made in testing mode and cannot run in this release. Make a new plan."
+
+
+def shown_step(step, release):
+    """(action, variant, reasons) as displayed. In a release a draft step
+    (testing only) is shown as not available, without draft wording; the
+    stored plan is unchanged and holds it as before."""
+
+    if release and step.get("support") == "draft":
+        return "BLOCKED", None, [RELEASE_UNAVAILABLE]
+    return step["action"], step["variant_id"], step["reasons"]
+
+
+def plan_table(plan, release=False):
     rows = []
     for step in plan["steps"]:
-        reasons = "".join(f"<li>{esc(r)}</li>" for r in step["reasons"])
-        rows.append(f'<tr class="a-{esc(step["action"].lower())}"><td>{esc(step["component"])}</td>'
-                    f'<td>{esc(step["action"])}</td><td>{esc(step["variant_id"] or "-")}</td>'
+        action, variant, shown = shown_step(step, release)
+        reasons = "".join(f"<li>{esc(r)}</li>" for r in shown)
+        rows.append(f'<tr class="a-{esc(action.lower())}"><td>{esc(step["component"])}</td>'
+                    f'<td>{esc(action)}</td><td>{esc(variant or "-")}</td>'
                     f'<td><ul>{reasons}</ul></td></tr>')
     mode = " · ALL OR NOTHING" if plan.get("all_or_nothing") else ""
     return (f'<p>Plan <code>{esc(plan["plan_id"])}</code> on <b>{esc(plan["target"]["target_id"])}</b> '
@@ -1558,7 +1612,7 @@ def plan_table(plan):
             f'<table><tr><th>Component</th><th>Action</th><th>Variant</th><th>Reasons</th></tr>{"".join(rows)}</table>')
 
 
-def plan_summary(plan):
+def plan_summary(plan, release=False):
     """The plan page's summary and table: Changes leaves out SKIP steps,
     which are only verified (lab finding, web UI pass 1 step 9)."""
 
@@ -1571,7 +1625,7 @@ def plan_summary(plan):
             f'<div><dt>Changes</dt><dd>{esc(", ".join(changes) or "nothing")}</dd></div>'
             + (f'<div><dt>Verified only</dt><dd>{esc(", ".join(skipped))}</dd></div>' if skipped else "")
             + f'<div><dt>Held or blocked</dt><dd>{esc(", ".join(held) or "none")}</dd></div></dl>'
-            + plan_table(plan))
+            + plan_table(plan, release))
 
 
 def already_run(plan_id):
@@ -1789,7 +1843,12 @@ class Handler(BaseHTTPRequestHandler):
         token, session = self.session()
         if session is None:
             return self.redirect("/login")
+        if account_view.blocked(session, path):
+            return self.redirect(account_view.PATH)
         try:
+            if path == account_view.PATH:
+                return self.send_html(page("Change password", account_view.form(
+                    csrf(session), session["must_change"]), session))
             if path == "/":
                 return self.workspace(session, token)
             if path == "/batch":
@@ -1832,8 +1891,8 @@ class Handler(BaseHTTPRequestHandler):
         """Add server; after a refused name (409) or an invalid one (400) the
         form comes back with its non-secret fields kept (UI spec 5.3)."""
 
-        self.send_html(page("Add a server", cleanup_view.render_add_form(csrf(session), values, error), session),
-                       status)
+        form = cleanup_view.render_add_form(csrf(session), values, error, lab_choice=self.app.config.testing)
+        self.send_html(page("Add a server", form, session), status)
 
     def name_refused(self, session, values):
         """Answer a refused name at scan or enrolment, or return False when it
@@ -1884,14 +1943,16 @@ class Handler(BaseHTTPRequestHandler):
             return self.send_html(page("Saved servers", body, session))
         rows = "".join(
             f'<tr><td><a href="/servers/{esc(t["target_id"])}">{esc(t["target_id"])}</a></td>'
-            f'<td><code>{esc(t["host"])}</code></td><td>{"lab" if t.get("lab") else ""}</td>'
-            f'<td><a href="/servers/{esc(t["target_id"])}/apps" '
+            f'<td><code>{esc(t["host"])}</code></td>'
+            + (f'<td>{"lab" if self.app.lab(t) else ""}</td>' if self.app.config.testing else "")
+            + f'<td><a href="/servers/{esc(t["target_id"])}/apps" '
             f'aria-label="Applications on {esc(t["target_id"])}">Applications &rarr;</a></td></tr>'
             for t in targets)
         body = ('<p class="hint">Choose a server to browse its applications.</p>'
                 '<table><caption class="visually-hidden">Saved servers</caption>'
-                '<tr><th scope="col">Server</th><th scope="col">Host</th><th scope="col">Kind</th>'
-                f'<th scope="col">Open</th></tr>{rows}</table>'
+                '<tr><th scope="col">Server</th><th scope="col">Host</th>'
+                + ('<th scope="col">Kind</th>' if self.app.config.testing else '')  # release: no lab kind
+                + f'<th scope="col">Open</th></tr>{rows}</table>'
                 '<p class="hint"><a href="/batch">Batch plan</a> (several servers or applications) '
                 'stays available from the earlier screen.</p>')
         self.send_html(page("Saved servers", body, session))
@@ -1978,7 +2039,7 @@ class Handler(BaseHTTPRequestHandler):
         side = (self.details(by_id.get(chosen), selected, managed)
                 + self.selection(session, entry, by_id, recorded, record is not None, selected, kept, target))
         body = (f'<p><a href="{"/" if temp else "/servers"}">&larr; {"Workspace" if temp else "Saved servers"}</a></p>'
-                f'<p>{esc(target)} · <code>{esc(entry["host"])}</code>{" · lab" if entry.get("lab") else ""}{where}</p>'
+                f'<p>{esc(target)} · <code>{esc(entry["host"])}</code>{" · lab" if self.app.lab(entry) else ""}{where}</p>'
                 f'{state}<div class="grid"><section class="card">{filters}{listing}</section>'
                 f'<section class="card" aria-live="polite">{side}</section></div>')
         self.send_html(page("Applications", body, session))
@@ -2021,9 +2082,10 @@ class Handler(BaseHTTPRequestHandler):
             f'<span class="hint">({hints[op]})</span></label>'
             for op in ("install", "adopt", "update", "remove"))
         drafts = any(by_id[c]["draft"] for c in selected)
-        draft = (f'<div id="draft-choice"{"" if drafts else " hidden"}>' + (
+        draft = '<div id="draft-choice" hidden></div>' if not self.app.config.testing else (
+            f'<div id="draft-choice"{"" if drafts else " hidden"}>' + (
             '<label><input type="checkbox" name="allow_draft" value="1"> allow the drafts in this selection '
-            '(you type each draft\'s name again at approval)</label>' if entry.get("lab") else
+            '(you type each draft\'s name again at approval)</label>' if self.app.lab(entry) else
             '<p class="hint">Drafts run on lab servers only; on this server the planner holds them.</p>')
             + '</div>')
         return (f'<form method="post" action="/servers/{esc(target)}/plan" id="plan-form">{csrf(session)}'
@@ -2044,20 +2106,25 @@ class Handler(BaseHTTPRequestHandler):
         """The earlier multi-server, multi-component form (batches, decision 7), now at /batch."""
         rows = "".join(
             f'<tr><td><a href="/servers/{esc(t["target_id"])}">{esc(t["target_id"])}</a></td>'
-            f'<td>{esc(t["host"])}</td><td>{"lab" if t["lab"] else ""}</td>'
-            f'<td><input type="checkbox" name="targets" value="{esc(t["target_id"])}"></td></tr>'
+            f'<td>{esc(t["host"])}</td>'
+            + (f'<td>{"lab" if self.app.lab(t) else ""}</td>' if self.app.config.testing else "")
+            + f'<td><input type="checkbox" name="targets" value="{esc(t["target_id"])}"></td></tr>'
             for t in self.app.targets())
         catalog = load_component_definitions(self.app.config.definitions_dir)
+        offered = {a["id"] for a in self.app.catalog()}
+        catalog = {c: d for c, d in catalog.items() if c in offered}
         options = "".join(f'<label><input type="checkbox" name="components" value="{esc(c)}"> '
                           f'{esc(c)} <small>{esc(catalog[c].display_name)}</small></label>' for c in sorted(catalog))
         body = (f'<form method="post" action="/plan">{csrf(session)}'
-                f'<table><tr><th>Server</th><th>Host</th><th></th><th>Plan</th></tr>{rows}</table>'
+                f'<table><tr><th>Server</th><th>Host</th>{"<th></th>" if self.app.config.testing else ""}'
+                f'<th>Plan</th></tr>{rows}</table>'
                 f'<fieldset><legend>Components</legend>{options}</fieldset>'
                 f'<label>Operation <select name="operation">'
                 + "".join(f'<option value="{o}">{o}</option>' for o in OPERATIONS)
                 + '</select></label> <label><input type="checkbox" name="all_or_nothing" value="1"> all or nothing</label> '
-                '<label><input type="checkbox" name="allow_draft" value="1"> allow drafts (lab servers only)</label> '
-                '<button>Make plan</button><p class="hint">Several servers make a batch: one approval, '
+                + ('<label><input type="checkbox" name="allow_draft" value="1"> allow drafts (lab servers only)</label> '
+                   if self.app.config.testing else '')
+                + '<button>Make plan</button><p class="hint">Several servers make a batch: one approval, '
                 'applied server by server, stopping at the first failure.</p></form>')
         self.send_html(page("Batch plan", body, session))
 
@@ -2097,7 +2164,7 @@ class Handler(BaseHTTPRequestHandler):
         by = approver(plan_id) if approved else None
         target = plan["target"]["target_id"]
         runnable = plan.get("runnable", [])
-        body = plan_summary(plan)
+        body = plan_summary(plan, not self.app.config.testing)
         # A plan runs once; after that only its result (Report) makes sense
         # (lab finding, combined test step 12).
         already = already_run(plan_id)
@@ -2114,6 +2181,8 @@ class Handler(BaseHTTPRequestHandler):
             issues = [i for i in issues if i != "Nothing in the plan is runnable."]
         if issues:
             body += "<ul class='error'>" + "".join(f"<li>{esc(i)}</li>" for i in issues) + "</ul>"
+        if check.get("release_refused"):
+            return self.send_html(page("Plan", body, session))  # no approve, apply or run controls
         if check["verification_only"] and check["passed"]:
             body += (f'<form method="post" action="/plans/{plan_id}/apply">{csrf(session)}'
                      f'<p>Verification only: no approval needed.</p><button>Run verification</button></form>')
@@ -2149,7 +2218,7 @@ class Handler(BaseHTTPRequestHandler):
         # Authorized by plan_page (recorded owner) before this reads anything.
         # Offline: the owner's private Secret Share record, if one exists.
         share = self.app.shares.for_owner(plan_id, session["user"])
-        body = plan_summary(plan) + saved_run_report(plan_id, plan, self.app.connection_host(plan_id), share)
+        body = plan_summary(plan, not self.app.config.testing) + saved_run_report(plan_id, plan, self.app.connection_host(plan_id), share)
         body += (f'<p class="notice" role="status">This plan was made on an earlier temporary connection to '
                  f'<b>{esc(target)}</b>{" before ownership was recorded" if legacy else ", which has ended"}. '
                  f'You can read it and its saved run report here, but it cannot be approved, applied, '
@@ -2163,9 +2232,11 @@ class Handler(BaseHTTPRequestHandler):
         for plan_id in batch["plans"]:
             plan_bytes, plan, _ = run.load_plan(plan_id)
             plans.append(plan)
-            parts.append(plan_table(plan) + f'<p>Plan hash <code>{esc(plan_digest(plan_bytes))}</code></p>')
+            parts.append(plan_table(plan, not self.app.config.testing) + f'<p>Plan hash <code>{esc(plan_digest(plan_bytes))}</code></p>')
         body = f'<p>State: <b>{esc(batch["state"])}</b></p>' + "".join(parts)
-        if batch["state"] == "planned":
+        if any(self.app.release_refuses(plan) for plan in plans):
+            body += f'<p class="error" role="alert">{esc(TESTING_PLAN_REFUSED)}</p>'
+        elif batch["state"] == "planned":
             fields, seen = [], set()
             for plan in plans:
                 for name, what, warnings in risky_steps(plan, include_drafts=True):
@@ -2233,6 +2304,10 @@ class Handler(BaseHTTPRequestHandler):
             return self.send_html(page("Refused", "<p>The form expired; reload the page.</p>", session),
                                   HTTPStatus.FORBIDDEN)
         user = session["user"]
+        if account_view.blocked(session, path):
+            return self.redirect(account_view.PATH)
+        if path == account_view.PATH:
+            return self.change_password(token, session, form)
         try:
             if path == "/logout":
                 self.app.sessions.logout(token)
@@ -2326,6 +2401,22 @@ class Handler(BaseHTTPRequestHandler):
         self.app.audit(form.get("user"), "login")
         self.redirect("/", [("Set-Cookie", self.cookie(token))])
 
+    def change_password(self, token, session, form):
+        """The user's own password: every other session ends (owner decision
+        2026-12-01); this browser gets a new session."""
+
+        try:
+            if form.get("new", "") != form.get("again", ""):
+                raise AuthError("The new passwords differ.")
+            new_token = self.app.sessions.change_password(token, form.get("current", ""), form.get("new", ""))
+        except AuthError as error:
+            self.app.audit(session["user"], "password_change_failed")
+            return self.send_html(page("Change password", account_view.form(
+                csrf(session), session["must_change"], str(error)), session), HTTPStatus.BAD_REQUEST)
+        self.app.audit(session["user"], "password_changed")
+        self.app.drop_pending_of(session["user"])
+        self.redirect("/", [("Set-Cookie", self.cookie(new_token))])
+
     def post_plan(self, user, form):
         targets = self.fields.get("targets", [])
         components = self.fields.get("components", [])
@@ -2348,8 +2439,9 @@ class Handler(BaseHTTPRequestHandler):
     def post_scan(self, session, form):
         host, user = form.get("host", "").strip(), form.get("user", "").strip()
         name = form.get("name", "").strip()
+        lab = self.app.config.testing and form.get("lab") == "1"  # release: never a lab server
         values = {"name": name, "host": host, "port": form.get("port", ""), "user": user,
-                  "lab": form.get("lab") == "1", "save": form.get("save") == "1"}
+                  "lab": lab, "save": form.get("save") == "1"}
         if self.name_refused(session, values):  # before any network step (UI spec 5)
             return
         port = int(form.get("port") or 22)
@@ -2357,7 +2449,7 @@ class Handler(BaseHTTPRequestHandler):
         pending = secrets.token_hex(8)
         with self.app.lock:
             self.app.pending[pending] = {"host": host, "port": port, "user": user, "name": name,
-                                         "lab": form.get("lab") == "1", "keys": keys,
+                                         "lab": lab, "keys": keys,
                                          "save": form.get("save") == "1",
                                          "by": session["user"], "at": time.time()}
         save = form.get("save") == "1"
@@ -2425,7 +2517,8 @@ def serve(app, host, port, certfile=None, keyfile=None):
         context.minimum_version = ssl.TLSVersion.TLSv1_2
         context.load_cert_chain(certfile, keyfile)
         httpd.socket = context.wrap_socket(httpd.socket, server_side=True)
-    print(f"DSSA web UI on {'https' if certfile else 'http'}://{host}:{port}/")
+    mode = "testing (lab servers and drafts)" if app.config.testing else "release"
+    print(f"DSSA web UI {VERSION}, {mode}, on {'https' if certfile else 'http'}://{host}:{port}/")
     try:
         httpd.serve_forever()
     except KeyboardInterrupt:

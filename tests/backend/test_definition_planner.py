@@ -74,9 +74,12 @@ class Scenario:
         self, component, manager="apt", os_id="ubuntu", version="24.04",
         installed=(), executables=(), units=(), paths=(), repo_text="",
         panels=NO_PANELS, ports=NO_PORTS, arch="x86_64", dpkg_arch="amd64",
-        kernel=None,
+        kernel=None, definition=None,
     ):
         self.component = component
+        # An in-memory definition (dict) replaces the file, e.g. a synthetic
+        # draft once every real nginx variant is supported (2026-12-01).
+        self.definition = definition
         self.manager = manager
         self.os_id = os_id
         self.version = version
@@ -127,7 +130,8 @@ def run_new(scenario):
             sources.mkdir(parents=True, exist_ok=True)
             (sources / name).write_text(scenario.repo_text)
 
-        definition = (DEFINITIONS / f"{scenario.component}.json").read_text()
+        definition = (json.dumps(scenario.definition) if scenario.definition is not None
+                      else (DEFINITIONS / f"{scenario.component}.json").read_text())
 
         script = f"""
 set -euo pipefail
@@ -142,6 +146,14 @@ plan_component_from_definition {shlex.quote(definition)} \\
     {shlex.quote(scenario.panels)} {shlex.quote(scenario.ports)}
 """
         return _run(script)
+
+
+def draft_copy(component):
+    """The real definition with every variant marked draft."""
+    data = json.loads((DEFINITIONS / f"{component}.json").read_text())
+    for variant in data["variants"]:
+        variant["support"] = "draft"
+    return data
 
 
 def host_lacks(*paths):
@@ -254,7 +266,8 @@ class DecisionTests(unittest.TestCase):
     def test_docker_clean_host_is_install(self):
         self.assert_parity(Scenario("docker"), "INSTALL", "INSTALL")
 
-    # Nginx: draft, matched on package manager only.
+    # Nginx: supported since the grouped promotion (2026-12-01), matched
+    # on package manager only.
 
     def test_nginx_installed_is_skipped(self):
         self.assert_parity(
@@ -275,6 +288,10 @@ class DecisionTests(unittest.TestCase):
             (Scenario("nginx", panels='{"panels":["aapanel"]}'), "REVIEW", "REVIEW", None),
             (Scenario("nginx", ports='{"listening_tcp_ports":[443]}'), "REVIEW", "REVIEW", None),
             (Scenario("nginx", manager="dnf", os_id="rocky", version="10"),
+             "INSTALL", "INSTALL", None),
+            # The draft rule itself, on a synthetic draft copy of nginx.
+            (Scenario("nginx", manager="dnf", os_id="rocky", version="10",
+                      definition=draft_copy("nginx")),
              "INSTALL", "INSTALL", "REVIEW"),
         )
         for scenario, legacy_action, decision, action in cases:

@@ -67,3 +67,13 @@
 - [LOW] The Web UI theme adopts the design preview's sidebar and palette.
   The preview's brand block and current-page navigation styling remain
   visual polish items.
+
+- [LOW] Release mode refuses approval and apply of a plan made in testing
+  mode with drafts allowed, but still lets its owner run Report or Resume
+  rollback on it. Both only read or undo an earlier run; keep them unless a
+  release must hide every testing-mode run (2026-12-01 review).
+
+- [LOW] `docs/webui/package-release.sh` runs the Bash definition validator
+  on the packaged definitions, but its tests only reach a failure through
+  the Python validator. Add a case that only the Bash validator rejects if
+  the two validators ever drift.
