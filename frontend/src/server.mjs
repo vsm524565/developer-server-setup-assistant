@@ -71,15 +71,18 @@ export function createFrontend(config) {
   const staticFiles = Object.fromEntries(Object.keys(STATIC_TYPES).map(
     (name) => [name, readFileSync(path.join(config.staticDir, name))]));
 
+  // Which side answered: a ported screen ("frontend") or a forwarded Python
+  // page ("pages"). Lets an operator see the migration state on a live server.
   function send(res, status, body, extra = {}) {
     const data = Buffer.from(String(body));
     res.writeHead(status, { "Content-Type": "text/html; charset=utf-8", "Content-Length": data.length,
-      ...securityHeaders(secure), ...extra });
+      "X-DSSA-Served-By": "frontend", ...securityHeaders(secure), ...extra });
     res.end(data);
   }
 
   function redirect(res, where, extra = {}) {
-    res.writeHead(303, { Location: where, "Content-Length": 0, ...securityHeaders(secure), ...extra });
+    res.writeHead(303, { Location: where, "Content-Length": 0, "X-DSSA-Served-By": "frontend",
+      ...securityHeaders(secure), ...extra });
     res.end();
   }
 
@@ -123,7 +126,7 @@ export function createFrontend(config) {
         const lower = key.toLowerCase();
         if (!HOP_BY_HOP.has(lower) && !replaced.has(lower)) out[key] = value;
       }
-      res.writeHead(answer.statusCode, { ...out, ...own });
+      res.writeHead(answer.statusCode, { ...out, ...own, "X-DSSA-Served-By": "pages" });
       answer.pipe(res);
     });
     upstream.on("timeout", () => upstream.destroy(new Error("timeout")));

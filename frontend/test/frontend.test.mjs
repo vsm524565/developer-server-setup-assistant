@@ -232,7 +232,10 @@ test("screens not yet ported are forwarded with the session and the body", async
   const seen = upstreamSeen.at(-1);
   assert.equal(seen.cookie, cookie);
   assert.equal(seen.body, "csrf=c&component=nginx&operation=install");
-  assert.equal((await get("/servers/add?x=1", cookie)).headers.get("x-upstream"), "python");
+  const forwarded = await get("/servers/add?x=1", cookie);
+  assert.equal(forwarded.headers.get("x-upstream"), "python");
+  assert.equal(forwarded.headers.get("x-dssa-served-by"), "pages");
+  assert.equal((await get("/servers", cookie)).headers.get("x-dssa-served-by"), "frontend");
   assert.equal(upstreamSeen.at(-1).url, "/servers/add?x=1");
 });
 
