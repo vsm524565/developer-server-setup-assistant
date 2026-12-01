@@ -1,5 +1,15 @@
 # DSSA review gaps
 
+- [LOW] `backend/linux/engine/update.sh` still streams package upgrade
+  output. Review whether OpenLiteSpeed or Elasticsearch upgrade scripts
+  can emit credentials before claiming upgrade-output confidentiality;
+  the current suppression covers fresh package installation only.
+
+- [LOW] OpenLiteSpeed RPM installation output is suppressed defensively.
+  The observed credential disclosure was from its Ubuntu deb post-install
+  script. Verify the RPM's credential output and storage behavior without
+  recording generated credentials; mocked suppression is not live evidence.
+
 - [LOW] OpenLiteSpeed's EL variants retain the lab-verified `lsws.service`.
   The Ubuntu package uses canonical `lshttpd.service` with `lsws.service`
   as an alias. Confirm the EL package's canonical unit before changing its

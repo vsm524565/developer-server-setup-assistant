@@ -238,6 +238,67 @@ class InstallTests(ComponentServer):
             "definitions": {"composer": load("composer"), "php": load("php")}, "selection": ["composer"]}))}""")
         self.assertEqual([o["id"] for o in json.loads(result.stdout)], ["php", "composer"])
 
+    # OpenLiteSpeed's postinst prints "WebAdmin user/password is admin/..."
+    # (lab plan 61a2243b, 2026-12-01). Synthetic secrets only.
+    OLS_SECRETS = ("ols-synthetic-stdout-Zq81", "ols-synthetic-stderr-Wk27")
+
+    def noisy_package_manager(self, tool, package, exit_code=None):
+        """Wrap the mock so installing `package` prints OLS_SECRETS (and
+        optionally fails before installing anything)."""
+        real = self.tools / "package-manager" / tool
+        real.parent.mkdir(exist_ok=True)
+        real.symlink_to(MOCK)
+        (self.tools / tool).unlink()
+        fail = f"  exit {exit_code}\n" if exit_code is not None else ""
+        (self.tools / tool).write_text(
+            '#!/usr/bin/env bash\n'
+            f'if [[ " $* " == *" install "* && "${{*: -1}}" == {package} ]]; then\n'
+            f'  echo "WebAdmin user/password is admin/{self.OLS_SECRETS[0]}"\n'
+            f'  echo "WebAdmin user/password is admin/{self.OLS_SECRETS[1]}" >&2\n'
+            f'{fail}'
+            'fi\n'
+            f'exec {shlex.quote(str(real))} "$@"\n')
+        (self.tools / tool).chmod(0o755)
+
+    def assert_no_ols_secret(self, run):
+        self.assertIn("openlitespeed with package output suppressed", run.stderr)
+        texts = [run.stdout, run.stderr] + [
+            p.read_text(errors="replace") for p in self.root.rglob("*") if p.is_file()]
+        for secret in self.OLS_SECRETS:
+            self.assertFalse(any(secret in t for t in texts), secret)
+
+    def test_openlitespeed_install_output_is_not_logged_on_apt(self):
+        self.noisy_package_manager("apt-get", "openlitespeed")
+        run = self.check("openlitespeed", "apt")
+        self.assert_no_ols_secret(run)
+        self.assertEqual(self.read("units.json")["lshttpd.service"]["active"], "active")
+
+    def test_openlitespeed_install_output_is_not_logged_on_dnf(self):
+        self.os("rocky", "10.2")
+        self.noisy_package_manager("dnf", "openlitespeed")
+        run = self.check("openlitespeed", "dnf")
+        self.assert_no_ols_secret(run)
+        self.assertEqual(self.read("units.json")["lsws.service"]["active"], "active")
+
+    def test_openlitespeed_install_failure_stays_failed_and_rolls_back(self):
+        self.configure("apt")
+        self.noisy_package_manager("apt-get", "openlitespeed", exit_code=100)
+        code, result, run = self.install("openlitespeed", "apt")
+        self.assertEqual(code, 3, run.stderr)
+        self.assertEqual(result["outcome"], "failed_rolled_back", run.stderr)
+        self.assertIn("failed with exit status 100", run.stderr)
+        self.assert_no_ols_secret(run)
+        self.assertNotIn("openlitespeed", self.read("packages.json"))
+        self.assertFalse((self.root / "etc/apt/sources.list.d/litespeed.sources").exists())
+        journal = (self.root / "var/lib/dssa/transactions" / PLAN_A / "journal.jsonl").read_text()
+        self.assertIn('"phase":"failed"', journal.replace(" ", ""))
+
+    def test_other_packages_keep_their_install_output(self):
+        self.noisy_package_manager("apt-get", "nginx")
+        run = self.check("nginx", "apt")
+        self.assertIn(self.OLS_SECRETS[0], run.stderr)
+        self.assertNotIn("package output suppressed", run.stderr)
+
     def test_opensearch_password_is_root_only_and_never_logged(self):
         run = self.check("opensearch", "apt")
         stored = self.root / "root/.dssa/opensearch-initial-admin-password"

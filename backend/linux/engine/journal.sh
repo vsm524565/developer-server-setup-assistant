@@ -360,6 +360,17 @@ _tx_exec_metadata_refresh() {
     tx_journal "$plan_id" "$(_tx_step_entry "$component" "$index" package_metadata_refresh done)"
 }
 
+# Fresh-install output known to contain credentials: Elasticsearch RPM and
+# OpenLiteSpeed deb postinst ("WebAdmin user/password is admin/...").
+# Suppress OpenLiteSpeed RPM output defensively too; its live post-install
+# credential behavior remains to verify. Install output is discarded.
+_tx_install_output_secret() {
+    case "$1:$2" in
+        elasticsearch:dnf | openlitespeed:apt | openlitespeed:dnf) return 0 ;;
+    esac
+    return 1
+}
+
 _tx_exec_packages_install() {
     local plan_id="$1" component="$2" index="$3" manager="$4" step="$5"
     local tx before after status=0 upgraded package
@@ -393,7 +404,20 @@ _tx_exec_packages_install() {
             --argjson present "$(printf '%s\n' "${present[@]}" | jq -R 'select(length > 0)' | jq -cs .)" \
             '{packages_before: $b, packages: $p, already_installed: $present}')")" || return 1
 
-    if (( ${#missing[@]} > 0 )); then
+    if (( ${#missing[@]} > 0 )) && _tx_install_output_secret "$component" "$manager"; then
+        # Both streams are discarded, never kept: the package scripts print
+        # a generated credential (see _tx_install_output_secret).
+        printf 'Installing %s with package output suppressed (it can contain a generated credential).\n' \
+            "$component" >&2
+        case "$manager" in
+            apt) DEBIAN_FRONTEND=noninteractive _tx_apt install -y -- "${missing[@]}" >/dev/null 2>&1 ;;
+            dnf) dnf install -y -- "${missing[@]}" >/dev/null 2>&1 ;;
+        esac || {
+            status=$?
+            printf 'Package install for %s failed with exit status %s; its output stays suppressed.\n' \
+                "$component" "$status" >&2
+        }
+    elif (( ${#missing[@]} > 0 )); then
         case "$manager" in
             apt) DEBIAN_FRONTEND=noninteractive _tx_apt install -y -- "${missing[@]}" >&2 ;;
             dnf) dnf install -y -- "${missing[@]}" >&2 ;;
