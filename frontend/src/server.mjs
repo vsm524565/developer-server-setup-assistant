@@ -1,0 +1,270 @@
+// DSSA Node.js frontend (0.5.0). The browser talks only to this server.
+// Ported screens are rendered here from the bridge's JSON API (Unix socket);
+// every other path is forwarded to the Python pages on loopback, with the
+// same session, until its screen is ported (docs/design/nodejs-frontend.md).
+// No npm dependencies: Node 22 built-ins only.
+
+import http from "node:http";
+import { readFileSync } from "node:fs";
+import { fileURLToPath } from "node:url";
+import path from "node:path";
+import { bridgeClient, BridgeError } from "./bridge.mjs";
+import * as pages from "./pages.mjs";
+
+const COOKIE = "dssa_session";
+const MAX_FORM = 64 * 1024;
+const STATIC_TYPES = { "style.css": "text/css; charset=utf-8", "app.js": "text/javascript; charset=utf-8" };
+const HOP_BY_HOP = new Set(["connection", "keep-alive", "proxy-authenticate", "proxy-authorization",
+  "te", "trailer", "transfer-encoding", "upgrade", "host"]);
+const TARGET_RE = /^[a-z0-9][a-z0-9_-]{0,63}$/;
+
+export function securityHeaders(secure) {
+  const headers = {
+    "Cache-Control": "no-store",
+    "Content-Security-Policy": "default-src 'self'; script-src 'self'; style-src 'self'; img-src 'self'; " +
+      "connect-src 'self'; frame-ancestors 'none'; form-action 'self'; base-uri 'none'",
+    "X-Frame-Options": "DENY",
+    "X-Content-Type-Options": "nosniff",
+    "Referrer-Policy": "no-referrer",
+  };
+  if (secure) headers["Strict-Transport-Security"] = "max-age=31536000";
+  return headers;
+}
+
+function tokenOf(req) {
+  for (const part of (req.headers.cookie || "").split(";")) {
+    const [name, ...rest] = part.trim().split("=");
+    if (name === COOKIE) return rest.join("=") || null;
+  }
+  return null;
+}
+
+function readBody(req, limit = MAX_FORM) {
+  return new Promise((resolve, reject) => {
+    const chunks = [];
+    let size = 0;
+    let tooLarge = false;
+    req.on("data", (chunk) => {
+      size += chunk.length;
+      if (size > limit) {
+        // Keep reading (and dropping) the rest, so the client gets the 413.
+        if (!tooLarge) reject(Object.assign(new Error("Request too large."), { status: 413 }));
+        tooLarge = true;
+        chunks.length = 0;
+      } else {
+        chunks.push(chunk);
+      }
+    });
+    req.on("end", () => { if (!tooLarge) resolve(Buffer.concat(chunks)); });
+    req.on("error", reject);
+  });
+}
+
+export function createFrontend(config) {
+  const call = bridgeClient(config.bridgeSocket);
+  const version = config.version;
+  const secure = config.secure !== false;
+  const pagesUrl = new URL(config.pagesUrl);
+  if (pagesUrl.protocol !== "http:" || !["127.0.0.1", "localhost", "[::1]"].includes(pagesUrl.hostname)) {
+    throw new Error("The Python pages must be on a loopback http:// address.");
+  }
+  const staticFiles = Object.fromEntries(Object.keys(STATIC_TYPES).map(
+    (name) => [name, readFileSync(path.join(config.staticDir, name))]));
+
+  function send(res, status, body, extra = {}) {
+    const data = Buffer.from(String(body));
+    res.writeHead(status, { "Content-Type": "text/html; charset=utf-8", "Content-Length": data.length,
+      ...securityHeaders(secure), ...extra });
+    res.end(data);
+  }
+
+  function redirect(res, where, extra = {}) {
+    res.writeHead(303, { Location: where, "Content-Length": 0, ...securityHeaders(secure), ...extra });
+    res.end();
+  }
+
+  function cookie(value, expire = false) {
+    const parts = [`${COOKIE}=${value}`, "Path=/", "HttpOnly", "SameSite=Strict"];
+    if (secure) parts.push("Secure");
+    if (expire) parts.push("Max-Age=0");
+    return parts.join("; ");
+  }
+
+  async function session(req) {
+    const token = tokenOf(req);
+    if (!token) return { token: null, me: null };
+    try {
+      return { token, me: await call("GET", "/api/me", { token }) };
+    } catch (error) {
+      if (error instanceof BridgeError && error.status === 401) return { token: null, me: null };
+      throw error;
+    }
+  }
+
+  async function form(req) {
+    return new URLSearchParams((await readBody(req)).toString("utf8"));
+  }
+
+  // --- the Python pages, for screens not yet ported --------------------------
+  function forward(req, res, body) {
+    const headers = {};
+    for (const [key, value] of Object.entries(req.headers)) {
+      if (!HOP_BY_HOP.has(key.toLowerCase())) headers[key] = value;
+    }
+    headers.host = pagesUrl.host;
+    if (body) headers["content-length"] = String(body.length);
+    const upstream = http.request({ hostname: pagesUrl.hostname, port: pagesUrl.port, path: req.url,
+      method: req.method, headers, timeout: 120000 }, (answer) => {
+      // The frontend's security headers replace the upstream's (one copy each).
+      const own = securityHeaders(secure);
+      const replaced = new Set(Object.keys(own).map((k) => k.toLowerCase()));
+      const out = {};
+      for (const [key, value] of Object.entries(answer.headers)) {
+        const lower = key.toLowerCase();
+        if (!HOP_BY_HOP.has(lower) && !replaced.has(lower)) out[key] = value;
+      }
+      res.writeHead(answer.statusCode, { ...out, ...own });
+      answer.pipe(res);
+    });
+    upstream.on("timeout", () => upstream.destroy(new Error("timeout")));
+    upstream.on("error", () => {
+      if (!res.headersSent) send(res, 502, pages.errorPage(null, version, "Not available", "The DSSA pages are not reachable."));
+      else res.destroy();
+    });
+    if (body) upstream.end(body);
+    else req.pipe(upstream);
+  }
+
+  // --- ported screens ---------------------------------------------------------
+  async function handle(req, res) {
+    const url = new URL(req.url, "http://frontend.invalid");
+    const route = `${req.method} ${url.pathname}`;
+    const parts = url.pathname.split("/");
+
+    if (req.method === "GET" && parts[1] === "static" && parts.length === 3) {
+      const name = parts[2];
+      if (!Object.hasOwn(staticFiles, name)) return send(res, 404, "");
+      return send(res, 200, staticFiles[name], { "Content-Type": STATIC_TYPES[name] });
+    }
+    if (route === "GET /login") {
+      const { me } = await session(req);
+      return me ? redirect(res, "/") : send(res, 200, pages.loginPage(version));
+    }
+    if (route === "POST /login") {
+      const fields = await form(req);
+      try {
+        const answer = await call("POST", "/api/login", { body: { user: fields.get("user") || "", password: fields.get("password") || "" } });
+        return redirect(res, answer.must_change ? "/account/password" : "/", { "Set-Cookie": cookie(answer.token) });
+      } catch (error) {
+        if (error instanceof BridgeError && error.status < 500) {
+          return send(res, error.status === 401 ? 401 : 400, pages.loginPage(version, error.message));
+        }
+        throw error;
+      }
+    }
+    if (route === "POST /logout") {
+      const fields = await form(req);
+      const token = tokenOf(req);
+      if (token) {
+        try {
+          await call("POST", "/api/logout", { token, csrf: fields.get("csrf") || "", body: {} });
+        } catch (error) {
+          if (!(error instanceof BridgeError) || error.status >= 500) throw error;
+          if (error.status === 403) return send(res, 403, pages.errorPage(null, version, "Refused", "The form expired; reload the page."));
+        }
+      }
+      return redirect(res, "/login", { "Set-Cookie": cookie("", true) });
+    }
+
+    const native = route === "GET /account/password" || route === "POST /account/password" ||
+      route === "GET /servers" || route === "GET /jobs" ||
+      (req.method === "GET" && parts.length === 3 && parts[1] === "servers" && parts[2] !== "add");
+    if (!native) return forward(req, res);
+
+    const { token, me } = await session(req);
+    if (!me) return redirect(res, "/login");
+    if (me.must_change && !url.pathname.startsWith("/account/password")) return redirect(res, "/account/password");
+
+    if (route === "GET /account/password") return send(res, 200, pages.passwordPage(me, version));
+    if (route === "POST /account/password") {
+      const fields = await form(req);
+      try {
+        const answer = await call("POST", "/api/account/password", { token, csrf: fields.get("csrf") || "",
+          body: { current: fields.get("current") || "", new: fields.get("new") || "", again: fields.get("again") || "" } });
+        return redirect(res, "/", { "Set-Cookie": cookie(answer.token) });
+      } catch (error) {
+        if (error instanceof BridgeError && error.status === 403) {
+          return send(res, 403, pages.errorPage(me, version, "Refused", "The form expired; reload the page."));
+        }
+        if (error instanceof BridgeError && error.status === 400) {
+          return send(res, 400, pages.passwordPage(me, version, error.message));
+        }
+        throw error;
+      }
+    }
+    try {
+      if (route === "GET /servers") {
+        const answer = await call("GET", "/api/servers", { token });
+        return send(res, 200, pages.serversPage(me, version, answer.servers, me.mode === "testing"));
+      }
+      if (route === "GET /jobs") {
+        const answer = await call("GET", "/api/jobs", { token });
+        return send(res, 200, pages.runsPage(me, version, answer.jobs));
+      }
+      const target = decodeURIComponent(parts[2]);
+      if (!TARGET_RE.test(target)) return send(res, 400, pages.errorPage(me, version, "Not done", "Invalid server.", "/servers"));
+      const server = await call("GET", `/api/servers/${encodeURIComponent(target)}`, { token });
+      return send(res, 200, pages.serverPage(me, version, server));
+    } catch (error) {
+      if (error instanceof BridgeError && error.status < 500) {
+        return send(res, error.status, pages.errorPage(me, version, "Not done", error.message, "/servers"));
+      }
+      throw error;
+    }
+  }
+
+  return http.createServer((req, res) => {
+    handle(req, res).catch((error) => {
+      if (error?.status === 413) {
+        return send(res, 413, pages.errorPage(null, version, "Not done", "Request too large."), { Connection: "close" });
+      }
+      const status = error instanceof BridgeError ? (error.status >= 500 ? error.status : 502) : 500;
+      if (!(error instanceof BridgeError)) console.error(error);
+      if (!res.headersSent) send(res, status, pages.errorPage(null, version, "Not available", "DSSA could not answer; try again."));
+      else res.destroy();
+    });
+  });
+}
+
+export function configFromEnv(env = process.env) {
+  const here = path.dirname(fileURLToPath(import.meta.url));
+  const root = path.resolve(here, "..", "..");
+  const versionFile = env.DSSA_VERSION_FILE || path.join(root, "VERSION");
+  let version = "unknown";
+  try {
+    version = readFileSync(versionFile, "utf8").trim() || "unknown";
+  } catch { /* keep "unknown" */ }
+  const host = env.DSSA_FRONTEND_HOST || "127.0.0.1";
+  if (!["127.0.0.1", "::1", "localhost"].includes(host)) {
+    throw new Error("The frontend listens on loopback only; put the HTTPS proxy (nginx/aaPanel) in front of it.");
+  }
+  if (!env.DSSA_BRIDGE_SOCKET || !env.DSSA_PAGES_URL) {
+    throw new Error("Set DSSA_BRIDGE_SOCKET and DSSA_PAGES_URL.");
+  }
+  return {
+    host,
+    port: Number(env.DSSA_FRONTEND_PORT || 18446),
+    bridgeSocket: env.DSSA_BRIDGE_SOCKET,
+    pagesUrl: env.DSSA_PAGES_URL,
+    staticDir: env.DSSA_STATIC_DIR || path.join(root, "bridge", "webui", "static"),
+    secure: env.DSSA_FRONTEND_SECURE !== "0",
+    version,
+  };
+}
+
+if (process.argv[1] && fileURLToPath(import.meta.url) === path.resolve(process.argv[1])) {
+  const config = configFromEnv();
+  createFrontend(config).listen(config.port, config.host, () => {
+    console.log(`DSSA frontend ${config.version} on http://${config.host}:${config.port}/ (bridge ${config.bridgeSocket})`);
+  });
+}

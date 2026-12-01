@@ -1,0 +1,33 @@
+# DSSA Node.js frontend (0.5.0): the only thing the browser talks to, behind
+# the HTTPS proxy (nginx/aaPanel) for the chosen domain. It holds no secrets,
+# keys or state; it calls the bridge over its Unix socket.
+[Unit]
+Description=DSSA frontend (Node.js)
+After=dssa-bridge.service
+Requires=dssa-bridge.service
+
+[Service]
+User=dssa-frontend
+Group=dssa-frontend
+# Membership of dssa-webui gives access to the bridge socket only
+# (/var/lib/dssa-webui itself is 0700).
+SupplementaryGroups=dssa-webui
+WorkingDirectory=/opt/dssa-releases/CURRENT/frontend
+Environment=DSSA_FRONTEND_HOST=127.0.0.1
+Environment=DSSA_FRONTEND_PORT=18446
+Environment=DSSA_BRIDGE_SOCKET=/run/dssa-bridge/bridge.sock
+Environment=DSSA_PAGES_URL=http://127.0.0.1:18445
+Environment=DSSA_FRONTEND_SECURE=1
+ExecStart=/opt/dssa-node/current/bin/node src/server.mjs
+Restart=on-failure
+NoNewPrivileges=yes
+ProtectSystem=strict
+ProtectHome=yes
+PrivateTmp=yes
+PrivateDevices=yes
+ProtectKernelTunables=yes
+ProtectControlGroups=yes
+RestrictAddressFamilies=AF_UNIX AF_INET AF_INET6
+
+[Install]
+WantedBy=multi-user.target

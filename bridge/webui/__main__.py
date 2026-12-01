@@ -11,6 +11,8 @@
             (plain HTTP only with --host 127.0.0.1, behind a reverse proxy).
             Release mode by default: no lab servers, no draft components.
             --testing: lab servers and the lab-only draft gate (lab use only)
+            --api-socket PATH [--api-group GROUP]: JSON API for the Node.js
+            frontend on a 0660 Unix socket (same process, same sessions)
   version   print the DSSA version
   plan-owners [--dry-run]
             record who owns plans made on temporary servers before ownership
@@ -53,6 +55,8 @@ def main(argv=None):
     srv.add_argument("--key")
     srv.add_argument("--master-key")
     srv.add_argument("--testing", action="store_true")
+    srv.add_argument("--api-socket")
+    srv.add_argument("--api-group")
     sub.add_parser("version")
     owners = sub.add_parser("plan-owners")
     owners.add_argument("--dry-run", action="store_true")
@@ -109,7 +113,7 @@ def main(argv=None):
         if bool(args.cert) != bool(args.key):
             print("ERROR: --cert and --key go together.", file=sys.stderr)
             return 2
-        serve(App(cfg), args.host, args.port, args.cert, args.key)
+        serve(App(cfg), args.host, args.port, args.cert, args.key, args.api_socket, args.api_group)
         return 0
     return 2
 

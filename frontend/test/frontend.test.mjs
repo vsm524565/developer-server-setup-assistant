@@ -1,0 +1,280 @@
+import { test, before, after } from "node:test";
+import assert from "node:assert/strict";
+import http from "node:http";
+import { mkdtempSync, writeFileSync, rmSync } from "node:fs";
+import { tmpdir } from "node:os";
+import path from "node:path";
+import { createFrontend, configFromEnv } from "../src/server.mjs";
+import { html, raw, escape } from "../src/html.mjs";
+
+const dir = mkdtempSync(path.join(tmpdir(), "dssa-frontend-"));
+const socket = path.join(dir, "bridge.sock");
+writeFileSync(path.join(dir, "style.css"), "body{}");
+writeFileSync(path.join(dir, "app.js"), "// js");
+
+// --- a fake bridge: one user, sessions, CSRF and the forced change ----------
+const state = { sessions: new Map(), mustChange: false, password: "correct horse battery", calls: [],
+  servers: [{ target_id: "web1", host: "<b>192.0.2.1</b>" }], testing: false };
+function me(token) {
+  const s = state.sessions.get(token);
+  return { user: "alice", must_change: s.mustChange, csrf: s.csrf, version: "0.5.0",
+    mode: state.testing ? "testing" : "release" };
+}
+const bridge = http.createServer((req, res) => {
+  let body = "";
+  req.on("data", (c) => (body += c));
+  req.on("end", () => {
+    const json = (status, value) => { res.writeHead(status, { "Content-Type": "application/json" }); res.end(JSON.stringify(value)); };
+    const value = body ? JSON.parse(body) : {};
+    state.calls.push({ method: req.method, url: req.url, headers: req.headers, body: value });
+    if (req.method === "POST" && req.url === "/api/login") {
+      if (value.password !== state.password) return json(401, { error: "login_failed", message: "Wrong user name or password." });
+      const token = `t${state.sessions.size + 1}`;
+      state.sessions.set(token, { csrf: `c-${token}`, mustChange: state.mustChange });
+      return json(200, { token, ...me(token) });
+    }
+    const token = (req.headers.authorization || "").replace("Bearer ", "");
+    if (!state.sessions.has(token)) return json(401, { error: "session_expired", message: "Sign in again." });
+    if (req.method === "POST" && req.headers["x-dssa-csrf"] !== state.sessions.get(token).csrf) {
+      return json(403, { error: "csrf", message: "The form expired; reload the page." });
+    }
+    if (req.url === "/api/me") return json(200, me(token));
+    if (req.url === "/api/logout") { state.sessions.delete(token); return json(200, {}); }
+    if (req.url === "/api/account/password") {
+      if (value.new !== value.again) return json(400, { error: "refused", message: "The new passwords differ." });
+      state.sessions.delete(token);
+      const fresh = `t${state.sessions.size + 100}`;
+      state.sessions.set(fresh, { csrf: `c-${fresh}`, mustChange: false });
+      return json(200, { token: fresh, flash: "password_changed", ...me(fresh) });
+    }
+    if (state.sessions.get(token).mustChange) return json(403, { error: "password_change_required" });
+    if (req.url === "/api/servers") return json(200, { servers: state.servers.map((s) => ({ ...s, ...(state.testing ? { lab: true } : {}) })) });
+    if (req.url === "/api/jobs") return json(200, { jobs: [{ id: "j1", kind: "apply", target: "web1", user: "alice", plan_id: "p", code: null }] });
+    if (req.url === "/api/servers/web1") return json(200, { target_id: "web1", components: [{ id: "git", how: "adopted", recorded_at: "2026-12-01", packages: [{ package: "git", version: "2.43" }] }] });
+    if (req.url.startsWith("/api/servers/")) return json(404, { error: "not_found", message: "No saved server named nosuch." });
+    return json(404, { error: "not_found" });
+  });
+});
+
+// --- a fake Python pages upstream ------------------------------------------
+const upstreamSeen = [];
+const upstream = http.createServer((req, res) => {
+  let body = "";
+  req.on("data", (c) => (body += c));
+  req.on("end", () => {
+    upstreamSeen.push({ method: req.method, url: req.url, cookie: req.headers.cookie, body });
+    res.writeHead(200, { "Content-Type": "text/html; charset=utf-8", "X-Upstream": "python",
+      "X-Frame-Options": "DENY", "Cache-Control": "no-store" });
+    res.end(`<p>python page ${req.url}</p>`);
+  });
+});
+
+let frontend;
+let base;
+
+before(async () => {
+  await new Promise((r) => bridge.listen(socket, r));
+  await new Promise((r) => upstream.listen(0, "127.0.0.1", r));
+  frontend = createFrontend({ bridgeSocket: socket, pagesUrl: `http://127.0.0.1:${upstream.address().port}`,
+    staticDir: dir, secure: true, version: "0.5.0" });
+  await new Promise((r) => frontend.listen(0, "127.0.0.1", r));
+  base = `http://127.0.0.1:${frontend.address().port}`;
+});
+
+after(() => {
+  frontend.close();
+  bridge.close();
+  upstream.close();
+  rmSync(dir, { recursive: true, force: true });
+});
+
+async function get(p, cookie) {
+  return fetch(base + p, { redirect: "manual", headers: cookie ? { cookie } : {} });
+}
+async function post(p, fields, cookie) {
+  return fetch(base + p, { method: "POST", redirect: "manual", body: new URLSearchParams(fields).toString(),
+    headers: { "content-type": "application/x-www-form-urlencoded", ...(cookie ? { cookie } : {}) } });
+}
+async function login(password = state.password) {
+  const r = await post("/login", { user: "alice", password });
+  return { r, cookie: (r.headers.get("set-cookie") || "").split(";")[0] };
+}
+function csrfOf(page) {
+  return /name="csrf" value="([^"]+)"/.exec(page)[1];
+}
+
+test("html escapes every value and keeps trusted fragments", () => {
+  assert.equal(String(html`<p>${"<script>&\"'"}</p>`), "<p>&lt;script&gt;&amp;&quot;&#x27;</p>");
+  assert.equal(String(html`<div>${html`<b>${"x<"}</b>`}${raw("<i>")}</div>`), "<div><b>x&lt;</b><i></div>");
+  assert.equal(escape(null), "");
+});
+
+test("login sets a secure session cookie and lands on the workspace", async () => {
+  const { r, cookie } = await login();
+  assert.equal(r.status, 303);
+  assert.equal(r.headers.get("location"), "/");
+  const set = r.headers.get("set-cookie");
+  for (const flag of ["HttpOnly", "SameSite=Strict", "Secure", "Path=/"]) assert.ok(set.includes(flag), flag);
+  assert.match(cookie, /^dssa_session=t\d+$/);
+});
+
+test("a wrong password shows the bridge's message, 401", async () => {
+  const { r } = await login("wrong password!!");
+  assert.equal(r.status, 401);
+  const page = await r.text();
+  assert.ok(page.includes("Wrong user name or password."));
+  assert.ok(page.includes("DSSA 0.5.0</footer>"));
+});
+
+test("security headers on every answer, including forwarded ones", async () => {
+  for (const r of [await get("/login"), await get("/servers/web1/apps", (await login()).cookie)]) {
+    assert.equal(r.headers.get("x-frame-options"), "DENY", "exactly one copy");
+    assert.equal(r.headers.get("cache-control"), "no-store", "exactly one copy");
+    assert.equal(r.headers.get("cache-control"), "no-store");
+    assert.equal(r.headers.get("referrer-policy"), "no-referrer");
+    assert.ok(r.headers.get("strict-transport-security"));
+    assert.ok(!r.headers.get("content-security-policy").includes("unsafe-inline"));
+  }
+});
+
+test("ported screens need a session", async () => {
+  for (const p of ["/servers", "/jobs", "/servers/web1", "/account/password"]) {
+    const r = await get(p);
+    assert.equal(r.status, 303, p);
+    assert.equal(r.headers.get("location"), "/login");
+  }
+});
+
+test("saved servers, a server record and runs render escaped bridge data", async () => {
+  const { cookie } = await login();
+  const servers = await (await get("/servers", cookie)).text();
+  assert.ok(servers.includes("&lt;b&gt;192.0.2.1&lt;/b&gt;"), "host escaped");
+  assert.ok(!servers.includes(">Kind</th>"), "release: no Kind column");
+  const record = await (await get("/servers/web1", cookie)).text();
+  assert.ok(record.includes("<td>git</td><td>adopted</td>"));
+  assert.ok(record.includes("git 2.43"));
+  const runs = await (await get("/jobs", cookie)).text();
+  assert.ok(runs.includes('<a href="/jobs/j1">j1</a>') && runs.includes("running"));
+  const missing = await get("/servers/nosuch", cookie);
+  assert.equal(missing.status, 404);
+  const bad = await get("/servers/Bad%20Name", cookie);
+  assert.equal(bad.status, 400);
+});
+
+test("testing mode shows the Kind column", async () => {
+  state.testing = true;
+  try {
+    const { cookie } = await login();
+    const page = await (await get("/servers", cookie)).text();
+    assert.ok(page.includes(">Kind</th>") && page.includes("<td>lab</td>"));
+  } finally {
+    state.testing = false;
+  }
+});
+
+test("a forced change allows only the password page and log out", async () => {
+  state.mustChange = true;
+  let cookie;
+  try {
+    const { r, cookie: c } = await login();
+    cookie = c;
+    assert.equal(r.headers.get("location"), "/account/password");
+  } finally {
+    state.mustChange = false;
+  }
+  for (const p of ["/servers", "/jobs", "/servers/web1"]) {
+    assert.equal((await get(p, cookie)).headers.get("location"), "/account/password", p);
+  }
+  const page = await (await get("/account/password", cookie)).text();
+  assert.ok(page.includes("Choose your own password before you continue"));
+  assert.ok(!page.includes('href="/servers"'), "minimal nav while forced");
+  assert.ok(page.includes('action="/logout"'));
+});
+
+test("password change forwards CSRF, rotates the cookie and refuses mismatches", async () => {
+  const { cookie } = await login();
+  const csrf = csrfOf(await (await get("/account/password", cookie)).text());
+  const refused = await post("/account/password", { csrf, current: "x", new: "aaaaaaaaaaaaaa", again: "bbbbbbbbbbbbbb" }, cookie);
+  assert.equal(refused.status, 400);
+  const refusedPage = await refused.text();
+  assert.ok(refusedPage.includes("The new passwords differ."));
+  assert.ok(!refusedPage.includes("aaaaaaaaaaaaaa"), "never echoes a password");
+  const ok = await post("/account/password", { csrf, current: state.password, new: "a brand new passphrase", again: "a brand new passphrase" }, cookie);
+  assert.equal(ok.status, 303);
+  const fresh = ok.headers.get("set-cookie").split(";")[0];
+  assert.notEqual(fresh, cookie);
+  assert.equal((await get("/servers", fresh)).status, 200);
+  assert.equal((await get("/servers", cookie)).headers.get("location"), "/login", "old session ended");
+  const call = state.calls.findLast((c) => c.url === "/api/account/password");
+  assert.equal(call.headers["x-dssa-csrf"], csrf);
+});
+
+test("a wrong CSRF token is refused 403", async () => {
+  const { cookie } = await login();
+  const r = await post("/account/password", { csrf: "forged", current: "x", new: "y", again: "y" }, cookie);
+  assert.equal(r.status, 403);
+});
+
+test("log out ends the bridge session and clears the cookie", async () => {
+  const { cookie } = await login();
+  const csrf = csrfOf(await (await get("/servers", cookie)).text());
+  const r = await post("/logout", { csrf }, cookie);
+  assert.equal(r.headers.get("location"), "/login");
+  assert.ok(r.headers.get("set-cookie").includes("Max-Age=0"));
+  assert.equal((await get("/servers", cookie)).headers.get("location"), "/login");
+});
+
+test("screens not yet ported are forwarded with the session and the body", async () => {
+  const { cookie } = await login();
+  const r = await post("/servers/web1/plan", { csrf: "c", component: "nginx", operation: "install" }, cookie);
+  assert.equal(r.status, 200);
+  assert.ok((await r.text()).includes("python page /servers/web1/plan"));
+  const seen = upstreamSeen.at(-1);
+  assert.equal(seen.cookie, cookie);
+  assert.equal(seen.body, "csrf=c&component=nginx&operation=install");
+  assert.equal((await get("/servers/add?x=1", cookie)).headers.get("x-upstream"), "python");
+  assert.equal(upstreamSeen.at(-1).url, "/servers/add?x=1");
+});
+
+test("static files are served locally; others 404", async () => {
+  assert.equal(await (await get("/static/style.css")).text(), "body{}");
+  assert.equal((await get("/static/app.js")).headers.get("content-type"), "text/javascript; charset=utf-8");
+  // A raw traversal path (no URL normalisation) never reads a file.
+  const traversal = await new Promise((resolve) => {
+    http.get({ host: "127.0.0.1", port: frontend.address().port, path: "/static/../package.json" }, (r) => {
+      let body = "";
+      r.on("data", (c) => (body += c));
+      r.on("end", () => resolve(body));
+    });
+  });
+  assert.ok(!traversal.includes("dssa-frontend"));
+  assert.equal((await get("/static/secret.txt")).status, 404);
+});
+
+test("an oversized form is refused 413", async () => {
+  const r = await post("/login", { user: "alice", password: "x".repeat(70 * 1024) });
+  assert.equal(r.status, 413);
+});
+
+test("an unreachable bridge is a 502 page, not a crash", async () => {
+  const other = createFrontend({ bridgeSocket: path.join(dir, "missing.sock"), pagesUrl: "http://127.0.0.1:9",
+    staticDir: dir, secure: true, version: "0.5.0" });
+  await new Promise((r) => other.listen(0, "127.0.0.1", r));
+  try {
+    const r = await fetch(`http://127.0.0.1:${other.address().port}/servers`, { redirect: "manual", headers: { cookie: "dssa_session=t1" } });
+    assert.equal(r.status, 502);
+    const forwarded = await fetch(`http://127.0.0.1:${other.address().port}/servers/add`, { redirect: "manual" });
+    assert.equal(forwarded.status, 502);
+  } finally {
+    other.close();
+  }
+});
+
+test("configuration refuses a public listener or a non-loopback pages URL", () => {
+  assert.throws(() => configFromEnv({ DSSA_FRONTEND_HOST: "0.0.0.0", DSSA_BRIDGE_SOCKET: "/s", DSSA_PAGES_URL: "http://127.0.0.1:1" }), /loopback/);
+  assert.throws(() => configFromEnv({}), /DSSA_BRIDGE_SOCKET/);
+  assert.throws(() => createFrontend({ bridgeSocket: socket, pagesUrl: "http://192.0.2.1:80", staticDir: dir, version: "x" }), /loopback/);
+  const config = configFromEnv({ DSSA_BRIDGE_SOCKET: "/s", DSSA_PAGES_URL: "http://127.0.0.1:1" });
+  assert.equal(config.host, "127.0.0.1");
+  assert.equal(config.secure, true);
+});

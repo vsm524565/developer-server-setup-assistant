@@ -2492,11 +2492,16 @@ LOGIN_FORM = ('<form method="post" action="/login"><label>User <input name="user
               '<button>Log in</button></form>')
 
 
-def serve(app, host, port, certfile=None, keyfile=None):
-    """Serve until interrupted. HTTPS unless bound to 127.0.0.1 without a certificate."""
+def serve(app, host, port, certfile=None, keyfile=None, api_socket=None, api_group=None):
+    """Serve until interrupted. HTTPS unless bound to 127.0.0.1 without a certificate.
+    api_socket: also serve the JSON API for the Node.js frontend on this Unix
+    socket, in this process (one App: shared sessions and runs)."""
 
     if not certfile and host != "127.0.0.1":
         raise SystemExit("Refusing plain HTTP on a non-loopback address; pass --cert and --key.")
+    if api_socket:
+        from bridge.webui.api import serve_api
+        serve_api(app, api_socket, api_group)
     handler = type("BoundHandler", (Handler,), {"app": app, "secure": bool(certfile)})
 
     def sweep():
@@ -2518,7 +2523,8 @@ def serve(app, host, port, certfile=None, keyfile=None):
         context.load_cert_chain(certfile, keyfile)
         httpd.socket = context.wrap_socket(httpd.socket, server_side=True)
     mode = "testing (lab servers and drafts)" if app.config.testing else "release"
-    print(f"DSSA web UI {VERSION}, {mode}, on {'https' if certfile else 'http'}://{host}:{port}/")
+    api = f", API on {api_socket}" if api_socket else ""
+    print(f"DSSA web UI {VERSION}, {mode}, on {'https' if certfile else 'http'}://{host}:{port}/{api}", flush=True)
     try:
         httpd.serve_forever()
     except KeyboardInterrupt:

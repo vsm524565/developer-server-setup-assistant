@@ -1,0 +1,235 @@
+"""The bridge's JSON API for the Node.js frontend (0.5.0, docs/design/nodejs-frontend.md).
+
+Served on a Unix socket only (owner decision 2026-12-01): the socket is
+0660 and owned by the web UI's account and a group the frontend's account
+belongs to; nothing else can connect. It runs inside the same process as
+the Python pages and shares their App: one set of sessions, runs and
+temporary connections, so a screen not yet ported can still be served by
+the Python pages with the same session.
+
+Rules stay here, never in the frontend:
+- Every call but login carries the session token (Authorization: Bearer).
+- Every change also carries the session's CSRF token (X-DSSA-CSRF).
+- Until a forced password change is done, only /api/me, the password change
+  and logout answer; everything else is 403 password_change_required.
+- An expired or missing session is 401 session_expired, never a redirect.
+"""
+
+import json
+import os
+import socketserver
+import threading
+import time
+from http import HTTPStatus
+from http.server import BaseHTTPRequestHandler
+from pathlib import Path
+
+from bridge.components import run
+from bridge.webui.auth import AuthError, Sessions
+from bridge.webui.version import VERSION
+
+MAX_BODY = 64 * 1024
+ALLOWED_WHILE_FORCED = {("GET", "/api/me"), ("POST", "/api/account/password"), ("POST", "/api/logout")}
+
+
+class ApiError(Exception):
+    def __init__(self, status, code, message=""):
+        super().__init__(message or code)
+        self.status, self.code, self.message = status, code, message or code
+
+
+class ApiHandler(BaseHTTPRequestHandler):
+    app = None
+    server_version = "DSSA-API"
+    sys_version = ""
+
+    def log_message(self, fmt, *args):  # no bodies, tokens or paths in logs
+        pass
+
+    def address_string(self):  # a Unix socket has no client address
+        return "local"
+
+    # --- plumbing ---------------------------------------------------------------
+
+    def send(self, value, status=HTTPStatus.OK):
+        data = json.dumps(value).encode()
+        self.send_response(status)
+        self.send_header("Content-Type", "application/json")
+        self.send_header("Cache-Control", "no-store")
+        self.send_header("Content-Length", str(len(data)))
+        self.end_headers()
+        self.wfile.write(data)
+
+    def body(self):
+        length = int(self.headers.get("Content-Length") or 0)
+        if length > MAX_BODY:
+            raise ApiError(HTTPStatus.REQUEST_ENTITY_TOO_LARGE, "too_large", "Request too large.")
+        if not length:
+            return {}
+        try:
+            value = json.loads(self.rfile.read(length))
+        except ValueError:
+            raise ApiError(HTTPStatus.BAD_REQUEST, "bad_json", "The request is not valid JSON.") from None
+        if not isinstance(value, dict) or not all(isinstance(k, str) for k in value):
+            raise ApiError(HTTPStatus.BAD_REQUEST, "bad_json", "The request must be a JSON object.")
+        return value
+
+    def token(self):
+        auth = self.headers.get("Authorization", "")
+        return auth[len("Bearer "):] if auth.startswith("Bearer ") else None
+
+    def session(self, method, path):
+        token = self.token()
+        session = self.app.sessions.get(token)
+        if session is None:
+            raise ApiError(HTTPStatus.UNAUTHORIZED, "session_expired", "Sign in again.")
+        if method == "POST" and not Sessions.csrf_ok(session, self.headers.get("X-DSSA-CSRF")):
+            raise ApiError(HTTPStatus.FORBIDDEN, "csrf", "The form expired; reload the page.")
+        if session.get("must_change") and (method, path) not in ALLOWED_WHILE_FORCED:
+            raise ApiError(HTTPStatus.FORBIDDEN, "password_change_required", "Choose a new password first.")
+        return token, session
+
+    def do_GET(self):
+        self._dispatch("GET")
+
+    def do_POST(self):
+        self._dispatch("POST")
+
+    def _dispatch(self, method):
+        path = self.path.split("?", 1)[0]
+        try:
+            body = self.body() if method == "POST" else {}
+            self.send(self.route(method, path, body))
+        except ApiError as error:
+            self.send({"error": error.code, "message": error.message}, error.status)
+        except AuthError as error:
+            self.send({"error": "refused", "message": str(error)}, HTTPStatus.BAD_REQUEST)
+        except KeyError as error:
+            message = error.args[0] if error.args else "Not found."
+            self.send({"error": "not_found", "message": str(message)}, HTTPStatus.NOT_FOUND)
+        except (run.RunError, ValueError, OSError) as error:
+            self.send({"error": "refused", "message": str(error)}, HTTPStatus.BAD_REQUEST)
+        except Exception:  # noqa: BLE001 - details to the terminal only
+            import traceback
+            traceback.print_exc()
+            self.send({"error": "internal", "message": "Something went wrong in the bridge."},
+                      HTTPStatus.INTERNAL_SERVER_ERROR)
+
+    # --- routes -------------------------------------------------------------------
+
+    def route(self, method, path, body):
+        app = self.app
+        if (method, path) == ("POST", "/api/login"):
+            return self.login(body)
+        token, session = self.session(method, path)
+        user = session["user"]
+        if (method, path) == ("GET", "/api/me"):
+            return self.me(session)
+        if (method, path) == ("POST", "/api/logout"):
+            return self.logout(token, user)
+        if (method, path) == ("POST", "/api/account/password"):
+            return self.change_password(token, session, body)
+        if (method, path) == ("GET", "/api/servers"):
+            return {"servers": [{"target_id": t["target_id"], "host": t["host"],
+                                 **({"lab": app.lab(t)} if app.config.testing else {})}
+                                for t in app.targets()]}
+        if (method, path) == ("GET", "/api/jobs"):
+            return {"jobs": [{"id": j.id, "kind": j.kind, "target": j.target, "user": j.user,
+                              "plan_id": j.plan_id, "code": None if j.finished is None else j.code}
+                             for j in app.jobs.recent() if app.may_see(user, j.target, j.plan_id, j.user)]}
+        parts = path.split("/")
+        if method == "GET" and len(parts) == 4 and parts[1:3] == ["api", "servers"]:
+            return self.server_record(user, parts[3])
+        raise ApiError(HTTPStatus.NOT_FOUND, "not_found", "No such API call.")
+
+    def me(self, session):
+        return {"user": session["user"], "must_change": bool(session.get("must_change")),
+                "csrf": session["csrf"], "version": VERSION,
+                "mode": "testing" if self.app.config.testing else "release"}
+
+    def login(self, body):
+        name, password = body.get("user"), body.get("password")
+        if not isinstance(name, str) or not isinstance(password, str):
+            raise ApiError(HTTPStatus.BAD_REQUEST, "bad_request", "User and password are required.")
+        try:
+            token = self.app.sessions.login(name, password)
+        except AuthError as error:
+            self.app.audit(name[:32], "login_failed")
+            raise ApiError(HTTPStatus.UNAUTHORIZED, "login_failed", str(error)) from None
+        self.app.audit(name, "login")
+        session = self.app.sessions.get(token)
+        return {"token": token, **self.me(session)}
+
+    def logout(self, token, user):
+        """As the Python pages: the user's temporary servers end once their
+        last session is gone."""
+        self.app.sessions.logout(token)
+        self.app.audit(user, "logout")
+        if user not in self.app.sessions.active_users():
+            for meta in self.app.temporary_of(user):
+                threading.Thread(target=self.app.end_temporary,
+                                 args=(user, meta["target_id"], "signed out", meta["tag"]), daemon=True).start()
+        return {}
+
+    def change_password(self, token, session, body):
+        current, new, again = (body.get(k, "") for k in ("current", "new", "again"))
+        if not all(isinstance(v, str) for v in (current, new, again)):
+            raise ApiError(HTTPStatus.BAD_REQUEST, "bad_request", "Passwords must be text.")
+        try:
+            if new != again:
+                raise AuthError("The new passwords differ.")
+            new_token = self.app.sessions.change_password(token, current, new)
+        except AuthError as error:
+            self.app.audit(session["user"], "password_change_failed")
+            raise ApiError(HTTPStatus.BAD_REQUEST, "refused", str(error)) from None
+        self.app.audit(session["user"], "password_changed")
+        self.app.drop_pending_of(session["user"])
+        return {"token": new_token, "flash": "password_changed", **self.me(self.app.sessions.get(new_token))}
+
+    def server_record(self, user, target):
+        from bridge.webui.app import TARGET_RE
+        if not TARGET_RE.fullmatch(target):
+            raise ApiError(HTTPStatus.BAD_REQUEST, "bad_request", "Invalid server.")
+        if target in self.app.temporary:
+            self.app.target_entry(target, user)  # the owner only, else KeyError
+            record = run.read_record(target, self.app.inventory(target), **self.app.access(target))
+        else:
+            self.app.target_entry(target, user)
+            record = run.read_record(target, self.app.inventory())
+        return {"target_id": target, "components": [
+            {"id": c, "how": e.get("how"), "recorded_at": e.get("recorded_at"),
+             "packages": [{"package": p["package"], "version": p["version"]} for p in e.get("packages", [])]}
+            for c, e in sorted(record["components"].items())]}
+
+
+class UnixApiServer(socketserver.ThreadingMixIn, socketserver.UnixStreamServer):
+    daemon_threads = True
+
+
+def open_socket(app, path, group=None):
+    """Bind the API socket (0660, optional group) and return the server."""
+
+    path = Path(path)
+    if path.is_symlink() or (path.exists() and not path.is_socket()):
+        raise SystemExit(f"Refusing to replace {path}: not a socket.")
+    if path.exists():
+        path.unlink()
+    handler = type("BoundApiHandler", (ApiHandler,), {"app": app})
+    old = os.umask(0o117)
+    try:
+        server = UnixApiServer(str(path), handler)
+    finally:
+        os.umask(old)
+    if group:
+        import grp
+        os.chown(path, -1, grp.getgrnam(group).gr_gid)
+    os.chmod(path, 0o660)
+    return server
+
+
+def serve_api(app, path, group=None):
+    """Serve the API on a background thread; returns the server."""
+
+    server = open_socket(app, path, group)
+    threading.Thread(target=server.serve_forever, daemon=True, name="dssa-api").start()
+    return server
