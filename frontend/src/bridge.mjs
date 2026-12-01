@@ -4,11 +4,12 @@
 import http from "node:http";
 
 export class BridgeError extends Error {
-  constructor(status, code, message, issues = []) {
+  constructor(status, code, message, issues = [], detail = null) {
     super(message || code);
     this.status = status;
     this.code = code;
     this.issues = issues;
+    this.detail = detail; // the bridge's whole answer, for structured refusals
   }
 }
 
@@ -32,7 +33,7 @@ export function bridgeClient(socketPath, { timeoutMs = 30000 } = {}) {
           }
           if (response.statusCode >= 400) {
             return reject(new BridgeError(response.statusCode, value?.error || "error", value?.message,
-              Array.isArray(value?.issues) ? value.issues.map(String) : []));
+              Array.isArray(value?.issues) ? value.issues.map(String) : [], value));
           }
           resolve(value);
         });

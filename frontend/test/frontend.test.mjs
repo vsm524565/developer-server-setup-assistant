@@ -81,6 +81,18 @@ const bridge = http.createServer((req, res) => {
       if (value.components.includes("bad")) return json(400, { error: "refused", message: "Plan refused.", issues: ["<i>issue</i>"] });
       return json(200, { plan_id: "p-1" });
     }
+    if (req.url === "/api/servers/scan") {
+      state.scanned = value;
+      if (value.name === "taken") return json(409, { error: "name_refused", values: { ...value, port: value.port }, segments: [["text", "<taken> is reserved. "], ["link", "/#pending-cleanup-heading", "Check cleanup"]] });
+      return json(200, { pending: "abcd", host: value.host, port: 22, user: value.user, name: value.name, save: value.save,
+        keys: [{ type: "ssh-ed25519", fingerprint: "SHA256:<fp>" }] });
+    }
+    if (req.url === "/api/servers/enrol") {
+      state.enrolled = value;
+      if (value.pending === "old") return json(400, { error: "refused", message: "The host key check expired; start again.", issues: [] });
+      return json(200, { target_id: "web2", temporary: value.pending === "temp" });
+    }
+    if (req.url === "/api/servers/tmp1/end" || req.url === "/api/servers/tmp1/cleanup/retry") { state.ended = [req.url, value]; return json(200, {}); }
     if (req.url === `/api/plans/${PLAN}`) return json(200, state.plan);
     if (req.url === `/api/plans/${PLAN}/approve`) { state.approved = value; return json(200, {}); }
     if (req.url === `/api/plans/${PLAN}/apply`) return json(400, { error: "refused", message: "Apply refused: <expired>.", issues: [] });
@@ -269,17 +281,17 @@ test("log out ends the bridge session and clears the cookie", async () => {
 
 test("screens not yet ported are forwarded with the session and the body", async () => {
   const { cookie } = await login();
-  const r = await post("/servers/scan", { csrf: "c", name: "web2", host: "192.0.2.2" }, cookie);
+  const r = await post("/plan", { csrf: "c", targets: "web1", components: "git" }, cookie);
   assert.equal(r.status, 200);
-  assert.ok((await r.text()).includes("python page /servers/scan"));
+  assert.ok((await r.text()).includes("python page /plan"));
   const seen = upstreamSeen.at(-1);
   assert.equal(seen.cookie, cookie);
-  assert.equal(seen.body, "csrf=c&name=web2&host=192.0.2.2");
-  const forwarded = await get("/servers/add?x=1", cookie);
+  assert.equal(seen.body, "csrf=c&targets=web1&components=git");
+  const forwarded = await get("/batch?x=1", cookie);
   assert.equal(forwarded.headers.get("x-upstream"), "python");
   assert.equal(forwarded.headers.get("x-dssa-served-by"), "pages");
   assert.equal((await get("/servers", cookie)).headers.get("x-dssa-served-by"), "frontend");
-  assert.equal(upstreamSeen.at(-1).url, "/servers/add?x=1");
+  assert.equal(upstreamSeen.at(-1).url, "/batch?x=1");
 });
 
 test("static files are served locally; others 404", async () => {
@@ -309,7 +321,7 @@ test("an unreachable bridge is a 502 page, not a crash", async () => {
   try {
     const r = await fetch(`http://127.0.0.1:${other.address().port}/servers`, { redirect: "manual", headers: { cookie: "dssa_session=t1" } });
     assert.equal(r.status, 502);
-    const forwarded = await fetch(`http://127.0.0.1:${other.address().port}/servers/add`, { redirect: "manual" });
+    const forwarded = await fetch(`http://127.0.0.1:${other.address().port}/batch`, { redirect: "manual" });
     assert.equal(forwarded.status, 502);
   } finally {
     other.close();
@@ -420,4 +432,38 @@ test("run page, polling and terminal input", async () => {
   const input = await post("/jobs/00112233aabbccdd/input", { csrf, line: "pw" }, cookie);
   assert.deepEqual(await input.json(), { sent: true, line: "pw" });
   assert.equal((await get("/jobs/00112233aabbccdd/poll?offset=0")).headers.get("location"), "/login");
+});
+
+test("add server: form, host-key scan, refusals and enrolment", async () => {
+  const { cookie, csrf } = await loginWithCsrf();
+  const form = await get("/servers/add", cookie);
+  assert.equal(form.headers.get("x-dssa-served-by"), "frontend");
+  const page = await form.text();
+  assert.ok(page.includes('action="/servers/scan"') && !page.includes('name="lab"'), "release: no lab box");
+  let r = await post("/servers/scan", { csrf, name: "web2", host: "192.0.2.2", port: "", user: "root", save: "1", lab: "1" }, cookie);
+  assert.equal(r.status, 200);
+  const scan = await r.text();
+  assert.ok(scan.includes("<code>SHA256:&lt;fp&gt;</code>") && scan.includes('name="pending" value="abcd"'));
+  assert.ok(scan.includes("Confirm key and save server"));
+  assert.deepEqual(state.scanned, { name: "web2", host: "192.0.2.2", port: "", user: "root", lab: true, save: true });
+  r = await post("/servers/scan", { csrf, name: "taken", host: "h", user: "u" }, cookie);
+  assert.equal(r.status, 409);
+  const refused = await r.text();
+  assert.ok(refused.includes('<p class="notice error" role="alert" id="name-error">&lt;taken&gt; is reserved. <a href="/#pending-cleanup-heading">Check cleanup</a></p>'));
+  assert.ok(refused.includes('value="taken" aria-invalid="true"'));
+  r = await post("/servers/enrol", { csrf, pending: "temp", password: "pw", fingerprint: "SHA256:x" }, cookie);
+  assert.equal(r.headers.get("location"), "/servers/web2/apps");
+  assert.equal(state.enrolled.password, "pw");
+  r = await post("/servers/enrol", { csrf, pending: "save", password: "pw", fingerprint: "SHA256:x" }, cookie);
+  assert.equal(r.headers.get("location"), "/servers/web2");
+  r = await post("/servers/enrol", { csrf, pending: "old", password: "pw", fingerprint: "x" }, cookie);
+  assert.equal(r.status, 400);
+  const expired = await r.text();
+  assert.ok(expired.includes("The host key check expired") && !expired.includes("pw"));
+  r = await post("/servers/tmp1/end", { csrf, connection: "tag-1" }, cookie);
+  assert.equal(r.headers.get("location"), "/");
+  assert.deepEqual(state.ended, ["/api/servers/tmp1/end", { connection: "tag-1" }]);
+  r = await post("/servers/tmp1/cleanup/retry", { csrf, connection: "tag-0" }, cookie);
+  assert.deepEqual(state.ended, ["/api/servers/tmp1/cleanup/retry", { connection: "tag-0" }]);
+  assert.equal((await post("/servers/scan", { csrf: "bad", name: "x" }, cookie)).status, 403);
 });

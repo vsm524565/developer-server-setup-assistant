@@ -28,7 +28,9 @@ from pathlib import Path
 from bridge.components import run
 from bridge.components.approval import CONFIRMATION, ApprovalError
 from bridge.webui import pending_cleanup_view as cleanup_view
+from bridge.webui import enrol as enrolment
 from bridge.webui import plan_view
+from bridge.webui import servers_view
 from bridge.webui.app import (CATEGORY_LABELS, JOB_ID_RE, MAX_SELECTED, OPERATION_LABELS, PLAN_ID_RE, TARGET_RE,
                               managed_by)
 from bridge.webui.auth import AuthError, Sessions
@@ -110,7 +112,11 @@ class ApiHandler(BaseHTTPRequestHandler):
             self.send({"error": error.code, "message": error.message}, error.status)
         except AuthError as error:
             self.send({"error": "refused", "message": str(error)}, HTTPStatus.BAD_REQUEST)
-        except (run.RunError, ValueError, OSError) as error:
+        except servers_view.Refused as refused:
+            # Add server comes back with its values and the message (UI spec 5.3).
+            self.send({"error": "name_refused", "values": refused.values,
+                       "segments": [list(s) for s in refused.segments]}, refused.status)
+        except (run.RunError, enrolment.EnrolError, ValueError, OSError) as error:
             # As the Python pages' "Not done": the message, then the planner's issues.
             issues = [str(i) for i in getattr(error, "issues", []) if str(i) != str(error)]
             self.send({"error": "refused", "message": str(error), "issues": issues}, HTTPStatus.BAD_REQUEST)
@@ -147,6 +153,11 @@ class ApiHandler(BaseHTTPRequestHandler):
                              for j in app.jobs.recent() if app.may_see(user, j.target, j.plan_id, j.user)]}
         if (method, path) == ("GET", "/api/workspace"):
             return self.workspace(token, user)
+        if (method, path) == ("POST", "/api/servers/scan"):
+            return self.scan(user, body)
+        if (method, path) == ("POST", "/api/servers/enrol"):
+            fields = self.texts(body, ("pending", "password", "fingerprint"))
+            return servers_view.enrol(self.app, user, fields["pending"], fields["password"], fields["fingerprint"])
         parts = path.split("/")
         if method == "GET" and len(parts) == 4 and parts[1:3] == ["api", "servers"]:
             return self.server_record(user, parts[3])
@@ -155,6 +166,12 @@ class ApiHandler(BaseHTTPRequestHandler):
                 return self.apps(user, parts[3])
             if (method, parts[4]) == ("POST", "plan"):
                 return self.plan(user, parts[3], body)
+            if (method, parts[4]) == ("POST", "end"):
+                servers_view.end_access(self.app, token, user, parts[3], self.texts(body, ("connection",))["connection"])
+                return {}
+        if len(parts) == 6 and parts[1:3] == ["api", "servers"] and parts[4:] == ["cleanup", "retry"] and method == "POST":
+            servers_view.retry_cleanup(self.app, token, user, parts[3], self.texts(body, ("connection",))["connection"])
+            return {}
         if len(parts) in (4, 5) and parts[1:3] == ["api", "plans"]:
             return self.plan_call(method, user, parts[3], parts[4] if len(parts) == 5 else None, body)
         if len(parts) in (4, 5) and parts[1:3] == ["api", "jobs"]:
@@ -213,6 +230,25 @@ class ApiHandler(BaseHTTPRequestHandler):
                 "temporary": [{"target_id": m["target_id"], "host": m["host"], "tag": m["tag"],
                                "expires": hhmm(m["expires"])} for m in self.app.temporary_of(user)],
                 "pending": cleanup_view.pending_view(self.app.pending_cleanup_of(user))}
+
+    @staticmethod
+    def texts(body, names):
+        """The named fields as text ("" when absent); anything else is refused."""
+        values = {name: body.get(name, "") for name in names}
+        if not all(isinstance(v, str) for v in values.values()):
+            raise ApiError(HTTPStatus.BAD_REQUEST, "bad_request", "Fields must be text.")
+        return values
+
+    def scan(self, user, body):
+        """Add server, step 1: the name is checked before any network step;
+        then the server's host keys are read for the user to compare."""
+        fields = self.texts(body, ("name", "host", "port", "user"))
+        flags = {k: body.get(k, False) for k in ("lab", "save")}
+        if not all(isinstance(v, bool) for v in flags.values()):
+            raise ApiError(HTTPStatus.BAD_REQUEST, "bad_request", "lab and save must be true or false.")
+        values = servers_view.form_values(
+            lambda k, d=None: (("1" if flags[k] else "") if k in flags else fields.get(k, d)), self.app.config.testing)
+        return servers_view.scan(self.app, user, values)
 
     def target(self, user, target):
         if not TARGET_RE.fullmatch(target):

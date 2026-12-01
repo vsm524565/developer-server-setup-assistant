@@ -12,6 +12,7 @@ import { bridgeClient, BridgeError } from "./bridge.mjs";
 import * as pages from "./pages.mjs";
 import * as workspace from "./workspace.mjs";
 import * as plans from "./plans.mjs";
+import * as servers from "./servers.mjs";
 
 const COOKIE = "dssa_session";
 const MAX_FORM = 64 * 1024;
@@ -200,7 +201,11 @@ export function createFrontend(config) {
     const serverScreen = parts.length === 4 && parts[1] === "servers" &&
       ((req.method === "GET" && parts[3] === "apps") || (req.method === "POST" && parts[3] === "plan"));
     const runPath = runScreen(req.method, parts);
-    const native = runPath || route === "GET /" || route === "GET /account/password" || route === "POST /account/password" ||
+    // Step 6: Add server, host-key scan, enrolment, End access, cleanup retry.
+    const addPath = route === "GET /servers/add" || route === "POST /servers/scan" || route === "POST /servers/enrol" ||
+      (req.method === "POST" && parts[1] === "servers" &&
+        ((parts.length === 4 && parts[3] === "end") || (parts.length === 5 && parts[3] === "cleanup" && parts[4] === "retry")));
+    const native = runPath || addPath || route === "GET /" || route === "GET /account/password" || route === "POST /account/password" ||
       route === "GET /servers" || route === "GET /jobs" || serverScreen ||
       (req.method === "GET" && parts.length === 3 && parts[1] === "servers" && parts[2] !== "add");
     if (!native) return forward(req, res);
@@ -228,6 +233,7 @@ export function createFrontend(config) {
     }
     if (serverScreen) return applications(req, res, url, parts, token, me);
     if (runPath) return runs(req, res, url, parts, token, me);
+    if (addPath) return addServer(req, res, parts, token, me);
     try {
       if (route === "GET /") {
         const answer = await call("GET", "/api/workspace", { token });
@@ -284,6 +290,39 @@ export function createFrontend(config) {
           req.method === "GET" ? "/" : back));
       }
       throw error;
+    }
+  }
+
+  async function addServer(req, res, parts, token, me) {
+    const testing = me.mode === "testing";
+    if (req.method === "GET") return send(res, 200, servers.addPage(me, version, testing));
+    const fields = await form(req);
+    const csrf = fields.get("csrf") || "";
+    try {
+      if (parts[2] === "scan") {
+        const shown = await call("POST", "/api/servers/scan", { token, csrf, body: {
+          name: fields.get("name") || "", host: fields.get("host") || "", port: fields.get("port") || "",
+          user: fields.get("user") || "", lab: fields.get("lab") === "1", save: fields.get("save") === "1" } });
+        return send(res, 200, servers.scanPage(me, version, shown));
+      }
+      if (parts[2] === "enrol") {
+        const result = await call("POST", "/api/servers/enrol", { token, csrf, body: {
+          pending: fields.get("pending") || "", password: fields.get("password") || "",
+          fingerprint: fields.get("fingerprint") || "" } });
+        const target = encodeURIComponent(result.target_id);
+        return redirect(res, result.temporary ? `/servers/${target}/apps` : `/servers/${target}`);
+      }
+      const target = encodeURIComponent(decodeURIComponent(parts[2]));
+      const what = parts[3] === "end" ? "end" : "cleanup/retry";
+      await call("POST", `/api/servers/${target}/${what}`, { token, csrf, body: { connection: fields.get("connection") || "" } });
+      return redirect(res, "/");
+    } catch (error) {
+      if (!(error instanceof BridgeError) || error.status >= 500) throw error;
+      if (error.code === "csrf") return send(res, 403, plans.refusedPage(me, version));
+      if (error.code === "name_refused") {
+        return send(res, error.status, servers.addPage(me, version, testing, error.detail.values, error.detail.segments));
+      }
+      return send(res, 400, workspace.notDonePage(me, version, error.message, error.issues || [], "/"));
     }
   }
 

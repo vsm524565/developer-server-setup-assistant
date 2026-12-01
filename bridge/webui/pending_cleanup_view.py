@@ -170,23 +170,35 @@ def render_pending(entries, csrf_field, now=None):
 
 # --- Add server and its collisions (section 5) -------------------------------------
 
-def collision_message(kind, name, expires=None):
-    """The one generic message for every non-owner collision, or the
-    owner's own guidance. name is the value the user typed."""
+def collision_segments(kind, name, expires=None):
+    """The one generic message for every non-owner collision, or the owner's
+    own guidance, as [("text", plain) | ("link", href, label)]. name is the
+    value the user typed; renderers escape every text."""
 
-    n = esc(name)
+    n = "" if name is None else str(name)
     if kind == "owner_pending":
-        when = f" (key expiry: {esc(hhmm(expires))})" if expires is not None else ""
-        return (f"{n} is still reserved while DSSA finishes cleaning up your earlier temporary connection{when}. "
-                f'<a href="/#pending-cleanup-heading">Check or retry cleanup on your Workspace</a>, or choose a '
-                f"different server name below.")
+        when = f" (key expiry: {hhmm(expires)})" if expires is not None else ""
+        return [("text", f"{n} is still reserved while DSSA finishes cleaning up your earlier temporary "
+                         f"connection{when}. "),
+                ("link", "/#pending-cleanup-heading", "Check or retry cleanup on your Workspace"),
+                ("text", ", or choose a different server name below.")]
     if kind == "owner_repair":
-        return (f"{n} is still reserved because DSSA cannot read its cleanup record on the web UI host. Automatic "
-                f"retry is paused until the record is repaired on the host; choose a different server name below.")
+        return [("text", f"{n} is still reserved because DSSA cannot read its cleanup record on the web UI host. "
+                         f"Automatic retry is paused until the record is repaired on the host; choose a different "
+                         f"server name below.")]
     if kind == "owner_active":
-        return (f"You already have an active temporary connection named {n}. Open it from your Workspace or "
-                f"choose a different server name below.")
-    return f"The server name {n} is not available. Choose a different server name, or try again later."
+        return [("text", f"You already have an active temporary connection named {n}. Open it from your "
+                         f"Workspace or choose a different server name below.")]
+    return [("text", f"The server name {n} is not available. Choose a different server name, or try again later.")]
+
+
+def render_segments(segments):
+    return "".join(esc(s[1]) if s[0] == "text" else f'<a href="{esc(s[1])}">{esc(s[2])}</a>' for s in segments)
+
+
+def collision_message(kind, name, expires=None):
+    """collision_segments as HTML (escaped here)."""
+    return render_segments(collision_segments(kind, name, expires))
 
 
 INVALID_NAME = "Invalid server name (lower case letters, digits, _ and -)."

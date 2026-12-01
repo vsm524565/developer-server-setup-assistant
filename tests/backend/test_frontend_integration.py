@@ -121,10 +121,14 @@ class FrontendBase(unittest.TestCase):
         self.assertEqual(response.status, 303)
         return response, response.getheader("Set-Cookie").split(";")[0]
 
-    def direct(self, path, cookie):
+    def direct(self, path, cookie, fields=None):
         """The same page straight from the Python pages, bypassing Node."""
         conn = http.client.HTTPConnection("127.0.0.1", self.pages.server_address[1], timeout=15)
-        conn.request("GET", path, headers={"Cookie": cookie})
+        if fields is not None:
+            conn.request("POST", path, body=urllib.parse.urlencode(fields), headers={
+                "Cookie": cookie, "Content-Type": "application/x-www-form-urlencoded"})
+        else:
+            conn.request("GET", path, headers={"Cookie": cookie})
         response = conn.getresponse()
         body = response.read().decode()
         conn.close()
@@ -372,6 +376,94 @@ class FrontendIntegrationTests(FrontendBase):
         self.assertIn("Only bob, who started this run, can type into it.", body)
         self.assertNotIn("s3cret", self.config.audit.read_text() if self.config.audit.exists() else "")
 
+    def both(self, path, cookie, fields):
+        """POST the same form through Node and straight to the Python pages."""
+        node, node_body = self.request("POST", path, fields, cookie)
+        python, python_body = self.direct(path, cookie, fields)
+        self.assertEqual(node.getheader("X-DSSA-Served-By"), "frontend", path)
+        self.assertEqual((node.status, node.getheader("Location"), node_body),
+                         (python.status, python.getheader("Location"), python_body), path)
+        return node, node_body
+
+    def csrf_of(self, cookie):
+        return re.search(r'name="csrf" value="([^"]+)"', self.request("GET", "/servers", cookie=cookie)[1]).group(1)
+
+    def test_add_server_scan_and_refusals_parity(self):
+        _, cookie = self.login()
+        csrf = self.csrf_of(cookie)
+        node, node_body = self.request("GET", "/servers/add", cookie=cookie)
+        self.assertEqual(node_body, self.direct("/servers/add", cookie)[1])
+        keys = [{"line": "x", "type": "ssh-ed25519", "fingerprint": "SHA256:<fp>"}]
+        form = {"csrf": csrf, "name": "web2", "host": "192.0.2.2", "port": "", "user": "root<", "save": "1"}
+        with mock.patch("bridge.webui.enrol.scan", return_value=keys) as scan, \
+                mock.patch("bridge.webui.servers_view.secrets.token_hex", return_value="feedface00000000"):
+            _, body = self.both("/servers/scan", cookie, form)
+            self.both("/servers/scan", cookie, {**form, "save": ""})
+        self.assertIn("Confirm key and save server", body)
+        self.assertEqual(scan.call_args.args, ("192.0.2.2", 22))
+        with mock.patch("bridge.webui.enrol.scan") as scan:
+            node, body = self.both("/servers/scan", cookie, {**form, "name": "Bad Name"})
+            self.assertEqual(node.status, 400)
+            node, body = self.both("/servers/scan", cookie, {**form, "name": "web1"})
+            self.assertEqual(node.status, 409)
+            self.assertIn("The server name web1 is not available.", body)
+            self.assertIn('value="192.0.2.2"', body, "non-secret values kept")
+            with mock.patch.object(self.app, "check_name_availability", return_value=("owner_pending", 1_800_000_000)):
+                _, body = self.both("/servers/scan", cookie, {**form, "name": "tmp9"})
+            self.assertIn('<a href="/#pending-cleanup-heading">', body)
+            self.both("/servers/scan", cookie, {**form, "port": "notaport"})
+        scan.assert_not_called()  # every refusal before any network step
+
+    def test_enrol_end_and_retry_parity(self):
+        _, cookie = self.login()
+        csrf = self.csrf_of(cookie)
+        pending = {"host": "192.0.2.2", "port": 22, "user": "root", "name": "web2", "lab": False, "keys": [],
+                   "save": False, "by": "alice", "at": time.time()}
+        for save, add in ((False, "add_temporary"), (True, "add_saved")):
+            with mock.patch.object(self.app, add, return_value={"target_id": "web2"}) as added:
+                # Once through each side: each request pops its own check.
+                self.app.pending["p1"] = {**pending, "save": save}
+                response, _ = self.request("POST", "/servers/enrol", {"csrf": csrf, "pending": "p1", "password": "pw",
+                                                                      "fingerprint": "SHA256:x"}, cookie)
+                self.app.pending["p1"] = {**pending, "save": save}
+                python, _ = self.direct("/servers/enrol", cookie, {"csrf": csrf, "pending": "p1", "password": "pw",
+                                                                   "fingerprint": "SHA256:x"})
+            self.assertEqual(response.getheader("Location"), "/servers/web2" if save else "/servers/web2/apps")
+            self.assertEqual(response.getheader("Location"), python.getheader("Location"))
+            added.assert_called_with("alice", {**pending, "save": save}, "pw", "SHA256:x")
+        self.app.pending["old"] = {**pending, "at": time.time() - 3600}
+        node, body = self.request("POST", "/servers/enrol", {"csrf": csrf, "pending": "old", "password": "pw", "fingerprint": "x"}, cookie)
+        self.app.pending["old"] = {**pending, "at": time.time() - 3600}
+        self.assertEqual(body, self.direct("/servers/enrol", cookie, {"csrf": csrf, "pending": "old", "password": "pw", "fingerprint": "x"})[1])
+        node, body = self.both("/servers/enrol", cookie, {"csrf": csrf, "pending": "old", "password": "pw", "fingerprint": "x"})
+        self.assertEqual(node.status, 400)
+        self.assertNotIn("pw<", body)
+        from bridge.webui.app import NameTaken
+        with mock.patch.object(self.app, "add_saved", side_effect=NameTaken("taken")):
+            fields = {"csrf": csrf, "pending": "p2", "password": "pw", "fingerprint": "x"}
+            self.app.pending["p2"] = {**pending, "save": True}
+            node, body = self.request("POST", "/servers/enrol", fields, cookie)
+            self.app.pending["p2"] = {**pending, "save": True}
+            python, python_body = self.direct("/servers/enrol", cookie, fields)
+        self.assertEqual((node.status, body), (python.status, python_body))
+        self.assertEqual(node.status, 409)
+        self.assertIn("The server name web2 is not available.", body)
+        # End access and cleanup retry: the flash on the next Workspace, through each side.
+        for path, method, result in (("/servers/tmp1/end", "end_temporary_result", ("removed", None)),
+                                     ("/servers/tmp1/cleanup/retry", "retry_cleanup", ("refused", None)),
+                                     ("/servers/tmp1/cleanup/retry", "retry_cleanup", ("pending_present", 1_800_000_000))):
+            with mock.patch.object(self.app, method, return_value=result) as called:
+                node, _ = self.request("POST", path, {"csrf": csrf, "connection": "tag-1"}, cookie)
+                node_page = self.request("GET", "/", cookie=cookie)[1]
+                python, _ = self.direct(path, cookie, {"csrf": csrf, "connection": "tag-1"})
+                python_page = self.direct("/", cookie)[1]
+            self.assertEqual((node.status, node.getheader("Location")), (303, "/"))
+            self.assertEqual(node.getheader("Location"), python.getheader("Location"))
+            self.assertEqual(node_page, python_page, path)
+            self.assertIn('id="flash"', node_page)
+            self.assertEqual(called.call_args.args[:2], ("alice", "tmp1"))
+        self.assertNotIn("tmp1", node_page.split('id="flash">')[1].split("</p>")[0] if result[0] == "refused" else "")
+
     def test_package_version_matches_the_release_version(self):
         package = json.loads((ROOT / "frontend/package.json").read_text())
         self.assertEqual(package["version"], (ROOT / "VERSION").read_text().strip())
@@ -382,6 +474,12 @@ class FrontendIntegrationTests(FrontendBase):
 class TestingModeParityTests(FrontendBase):
     """Testing mode: lab servers and draft components, on both sides."""
     TESTING = True
+
+    def test_add_form_has_the_lab_box_in_testing(self):
+        _, cookie = self.login()
+        body = self.request("GET", "/servers/add", cookie=cookie)[1]
+        self.assertEqual(body, self.direct("/servers/add", cookie)[1])
+        self.assertIn('name="lab"', body)
 
     def test_drafts_and_lab_parity(self):
         _, cookie = self.login()

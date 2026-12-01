@@ -47,6 +47,7 @@ from bridge.webui import enrol as enrolment
 from bridge.webui.auth import AuthError, Sessions, Users
 from bridge.webui import pending_cleanup_view as cleanup_view
 from bridge.webui import plan_view
+from bridge.webui import servers_view
 from bridge.webui import secret_share
 from bridge.webui.jobs import Job, Jobs, JobStartError
 
@@ -1888,20 +1889,9 @@ class Handler(BaseHTTPRequestHandler):
         form = cleanup_view.render_add_form(csrf(session), values, error, lab_choice=self.app.config.testing)
         self.send_html(page("Add a server", form, session), status)
 
-    def name_refused(self, session, values):
-        """Answer a refused name at scan or enrolment, or return False when it
-        looks free. Non-owners always get the same 409 response (UI spec 5.1)."""
-
-        name = values.get("name", "")
-        if not TARGET_RE.fullmatch(name):
-            self.add_page(session, values, cleanup_view.esc(cleanup_view.INVALID_NAME), HTTPStatus.BAD_REQUEST)
-            return True
-        taken = self.app.check_name_availability(session["user"], name)
-        if taken is None:
-            return False
-        self.add_page(session, values, cleanup_view.collision_message(taken[0], name, taken[1]),
-                      HTTPStatus.CONFLICT)
-        return True
+    def refused_add(self, session, refused):
+        """The Add server form again, with the refusal (UI spec 5.3)."""
+        self.add_page(session, refused.values, cleanup_view.render_segments(refused.segments), refused.status)
 
     def workspace(self, session, token=None):
         # The flash comes first in <main>, right after the heading (UI spec 9.1).
@@ -2265,15 +2255,10 @@ class Handler(BaseHTTPRequestHandler):
             if len(parts) == 4 and parts[1] == "servers" and parts[3] == "end":
                 # Ends the connection its form was rendered for (round 6), for its
                 # owner only, and reports the settled outcome once (UI spec 7.1).
-                code, expires = self.app.end_temporary_result(user, parts[2], "ended by the user",
-                                                              form.get("connection", ""))
-                self.app.sessions.set_flash(token, cleanup_view.flash("end", code, parts[2], expires))
+                servers_view.end_access(self.app, token, user, parts[2], form.get("connection", ""))
                 return self.redirect("/")
             if len(parts) == 5 and parts[1] == "servers" and parts[3:] == ["cleanup", "retry"]:
-                # One claim with the sweeper; one generic refusal (UI spec 6).
-                code, expires = self.app.retry_cleanup(user, parts[2], form.get("connection", ""))
-                shown = parts[2] if code != "refused" else ""
-                self.app.sessions.set_flash(token, cleanup_view.flash("retry", code, shown, expires))
+                servers_view.retry_cleanup(self.app, token, user, parts[2], form.get("connection", ""))
                 return self.redirect("/")
             if path == "/servers/scan":
                 return self.post_scan(session, form)
@@ -2376,54 +2361,21 @@ class Handler(BaseHTTPRequestHandler):
         return self.redirect(f"/plans/{plan_id}")
 
     def post_scan(self, session, form):
-        host, user = form.get("host", "").strip(), form.get("user", "").strip()
-        name = form.get("name", "").strip()
-        lab = self.app.config.testing and form.get("lab") == "1"  # release: never a lab server
-        values = {"name": name, "host": host, "port": form.get("port", ""), "user": user,
-                  "lab": lab, "save": form.get("save") == "1"}
-        if self.name_refused(session, values):  # before any network step (UI spec 5)
-            return
-        port = int(form.get("port") or 22)
-        keys = enrolment.scan(host, port)
-        pending = secrets.token_hex(8)
-        with self.app.lock:
-            self.app.pending[pending] = {"host": host, "port": port, "user": user, "name": name,
-                                         "lab": lab, "keys": keys,
-                                         "save": form.get("save") == "1",
-                                         "by": session["user"], "at": time.time()}
-        save = form.get("save") == "1"
-        use = ("used once to install the master\'s key, then dropped" if save else
-               "used once to install a key for this setup only, then dropped")
-        choices = "".join(f'<label><input type="radio" name="fingerprint" value="{esc(k["fingerprint"])}" required> '
-                          f'{esc(k["type"])} <code>{esc(k["fingerprint"])}</code></label>' for k in keys)
-        body = (f'<p>{esc(host)}:{port} offers these host keys. Compare one with the server\'s own '
-                f'(for example <code>ssh-keygen -lf /etc/ssh/ssh_host_ed25519_key.pub</code> on its console) '
-                f'before you confirm it.</p><form method="post" action="/servers/enrol">{csrf(session)}'
-                f'<input type="hidden" name="pending" value="{pending}">{choices}'
-                f'<label>Password of <b>{esc(user)}</b> ({use}): '
-                f'<input type="password" name="password" autocomplete="off" required></label>'
-                f'<button>{"Confirm key and save server" if save else "Confirm key and connect for this setup"}</button></form>')
-        self.send_html(page(f"Add {name}", body, session))
+        values = servers_view.form_values(form.get, self.app.config.testing)
+        try:
+            shown = servers_view.scan(self.app, session["user"], values)
+        except servers_view.Refused as refused:
+            return self.refused_add(session, refused)
+        self.send_html(page(f"Add {shown['name']}", servers_view.render_scan(shown, csrf(session)), session))
 
     def post_enrol(self, session, form):
-        user = session["user"]
-        with self.app.lock:
-            pending = self.app.pending.pop(form.get("pending", ""), None)
-        if pending is None or pending["by"] != user or time.time() - pending["at"] > 600:
-            raise ValueError("The host key check expired; start again.")
         try:
-            if not pending.get("save"):
-                meta = self.app.add_temporary(user, pending, form.get("password", ""), form.get("fingerprint", ""))
-                return self.redirect(f"/servers/{meta['target_id']}/apps")
-            entry = self.app.add_saved(user, pending, form.get("password", ""), form.get("fingerprint", ""))
-        except NameTaken:
-            # reserve_name stays the lock; the answer is the scan's (UI spec 5).
-            values = {k: pending.get(k) for k in ("name", "host", "port", "user", "lab", "save")}
-            if not self.name_refused(session, values):
-                self.add_page(session, values, cleanup_view.collision_message("generic", values["name"]),
-                              HTTPStatus.CONFLICT)
-            return
-        self.redirect(f"/servers/{entry['target_id']}")
+            result = servers_view.enrol(self.app, session["user"], form.get("pending", ""),
+                                        form.get("password", ""), form.get("fingerprint", ""))
+        except servers_view.Refused as refused:
+            return self.refused_add(session, refused)
+        target = result["target_id"]
+        self.redirect(f"/servers/{target}/apps" if result["temporary"] else f"/servers/{target}")
 
 
 LOGIN_FORM = ('<form method="post" action="/login"><label>User <input name="user" autocomplete="username" required></label>'

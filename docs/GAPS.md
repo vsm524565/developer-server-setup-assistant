@@ -1,5 +1,16 @@
 # DSSA review gaps
 
+- [MEDIUM] A web UI run that waits for terminal input has no time limit.
+  DSSA's runner and jobs (`bridge/webui/jobs.py`, `dssa-run.sh`) never end
+  an idle run, so it depends on the server's sudo password timeout. On
+  lab VM 192.168.56.110 (Ubuntu 24.04) `sudo -p PROMPT: true` with no input
+  was still waiting after 9 min 52 s (reproduced 2026-12-01), and a step-4
+  verification run waited past 10 minutes until its controller-side SSH was
+  stopped. While it waits the server counts as running: End access answers
+  "busy" and the temporary-access sweeper cannot end it. Nothing runs as
+  root before the password. Needs a decision: an input-wait limit in the
+  runner, a Stop control for the run's owner, or both.
+
 - [LOW] `backend/linux/engine/update.sh` still streams package upgrade
   output. Review whether OpenLiteSpeed or Elasticsearch upgrade scripts
   can emit credentials before claiming upgrade-output confidentiality;

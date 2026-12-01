@@ -273,6 +273,54 @@ class ApiTests(ApiBase):
         for path in (f"/api/plans/{self.PLAN_ID}", "/api/jobs/00112233aabbccdd/poll?offset=0", "/api/workspace"):
             self.assertEqual(self.call("GET", path, token=token)[1]["error"], "password_change_required", path)
 
+    def test_scan_enrol_end_and_retry(self):
+        import time as clock
+        from bridge.webui.enrol import EnrolError
+        token, csrf = self.login()
+        good = {"name": "web2", "host": "192.0.2.2", "port": "", "user": "root", "save": True, "lab": True}
+        keys = [{"line": "x", "type": "ssh-ed25519", "fingerprint": "SHA256:a"}]
+        with mock.patch("bridge.webui.enrol.scan", return_value=keys) as scan:
+            status, value = self.call("POST", "/api/servers/scan", good, token=token, csrf=csrf)
+            self.assertEqual(status, 200, value)
+            self.assertEqual((value["port"], value["save"], value["keys"]), (22, True, [{"type": "ssh-ed25519", "fingerprint": "SHA256:a"}]))
+            self.assertFalse(self.app.pending[value["pending"]]["lab"], "release: never a lab server")
+            status, value = self.call("POST", "/api/servers/scan", {**good, "name": "ubuntu24"}, token=token, csrf=csrf)
+            self.assertEqual((status, value["error"]), (409, "name_refused"))
+            self.assertEqual(value["segments"], [["text", "The server name ubuntu24 is not available. Choose a "
+                                                          "different server name, or try again later."]])
+            self.assertEqual(value["values"]["host"], "192.0.2.2")
+            self.assertEqual(self.call("POST", "/api/servers/scan", {**good, "name": "Bad"}, token=token, csrf=csrf)[0], 400)
+            self.assertEqual(self.call("POST", "/api/servers/scan", {**good, "save": "1"}, token=token, csrf=csrf)[0], 400)
+            self.assertEqual(self.call("POST", "/api/servers/scan", {**good, "port": 22}, token=token, csrf=csrf)[0], 400)
+            self.assertEqual(scan.call_count, 1, "refusals happen before any network step")
+        with mock.patch("bridge.webui.enrol.scan", side_effect=EnrolError("No host key could be read from 192.0.2.2:22.")):
+            status, value = self.call("POST", "/api/servers/scan", good, token=token, csrf=csrf)
+        self.assertEqual((status, value["message"]), (400, "No host key could be read from 192.0.2.2:22."))
+        self.app.pending["p1"] = {"host": "h", "port": 22, "user": "u", "name": "web2", "lab": False, "keys": [],
+                                  "save": False, "by": "alice", "at": clock.time()}
+        with mock.patch.object(self.app, "add_temporary", return_value={"target_id": "web2"}):
+            status, value = self.call("POST", "/api/servers/enrol", {"pending": "p1", "password": "s3cret!",
+                                                                     "fingerprint": "SHA256:a"}, token=token, csrf=csrf)
+        self.assertEqual((status, value), (200, {"target_id": "web2", "temporary": True}))
+        status, value = self.call("POST", "/api/servers/enrol", {"pending": "p1", "password": "s3cret!", "fingerprint": "x"},
+                                  token=token, csrf=csrf)
+        self.assertEqual((status, value["message"]), (400, "The host key check expired; start again."))
+        self.assertNotIn("s3cret", json.dumps(value))
+        self.app.pending["p2"] = {**self.app.pending.get("p2", {}), "host": "h", "port": 22, "user": "u", "name": "web2",
+                                  "lab": False, "keys": [], "save": False, "by": "bob", "at": clock.time()}
+        self.assertEqual(self.call("POST", "/api/servers/enrol", {"pending": "p2", "password": "x", "fingerprint": "x"},
+                                   token=token, csrf=csrf)[0], 400, "another user's host-key check")
+        with mock.patch.object(self.app, "end_temporary_result", return_value=("stale", None)) as end:
+            self.assertEqual(self.call("POST", "/api/servers/tmp1/end", {"connection": "t1"}, token=token, csrf=csrf), (200, {}))
+        end.assert_called_once_with("alice", "tmp1", "ended by the user", "t1")
+        self.assertEqual(self.call("GET", "/api/workspace", token=token)[1]["flash"]["text"],
+                         "That access to tmp1 has already ended, so nothing was removed.")
+        with mock.patch.object(self.app, "retry_cleanup", return_value=("refused", None)):
+            self.call("POST", "/api/servers/tmp1/cleanup/retry", {"connection": "t1"}, token=token, csrf=csrf)
+        self.assertNotIn("tmp1", self.call("GET", "/api/workspace", token=token)[1]["flash"]["text"])
+        self.assertEqual(self.call("POST", "/api/servers/tmp1/end", {"connection": 5}, token=token, csrf=csrf)[0], 400)
+        self.assertEqual(self.call("POST", "/api/servers/tmp1/end", {"connection": "t1"}, token=token)[0], 403)
+
 
 class TestingModeApiTests(ApiBase):
     TESTING = True

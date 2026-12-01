@@ -24,8 +24,8 @@ Bash backend → servers over SSH.** Design: `docs/design/nodejs-frontend.md`.
   `pages`). Ported: login/logout, password, Workspace, Saved servers, a
   server's record, Applications and plan creation, the plan page with
   approve/apply/Report/Resume, Runs, the run page with polling and terminal
-  input. Still Python: Add server/scan/enrol, End access and cleanup retry,
-  the read-only page of a plan from an ended connection (saved report,
+  input, Add server with host-key scan and enrolment, End access and
+  cleanup retry. Still Python: the read-only page of a plan from an ended connection (saved report,
   Secret Share), Batch.
 
 ## Install
