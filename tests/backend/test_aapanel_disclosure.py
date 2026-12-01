@@ -57,10 +57,23 @@ class DisclosurePlanTests(PanelServer):
         self.assertIn(f"Host changes by the vendor installer (accept them separately at approval): {disclosure}",
                       entry["reasons"])
 
-    def test_the_apt_plan_has_no_disclosure(self):
+    def test_the_verified_apt_plan_carries_its_disclosure(self):
+        # Panel hold closure (2026-12-01): the supported apt variant states
+        # what was observed on Ubuntu and needs the same typed acceptance.
+        self.os("ubuntu", "24.04")
         entry = self.plan_with("aapanel", "apt")
+        disclosure = load("aapanel")["variants"][0]["install_disclosure"]
+        self.assertEqual((entry["variant_id"], entry["support"]), ("ubuntu2404-vendor-installer", "supported"))
+        self.assertEqual(entry["details"], {"panel": "aapanel", "reversible": False, "disclosure": disclosure})
+        self.assertIn(f"Host changes by the vendor installer (accept them separately at approval): {disclosure}",
+                      entry["reasons"])
+        self.assertEqual([n for n, _, _ in risky_steps(plan_of(entry, "ubuntu24"))], ["aapanel", ACK])
+
+    def test_the_apt_draft_fallback_has_no_disclosure(self):
+        self.os("debian", "13")
+        entry = self.plan_with("aapanel", "apt")
+        self.assertEqual((entry["variant_id"], entry["support"]), ("apt-vendor-installer", "draft"))
         self.assertEqual(entry["details"], {"panel": "aapanel", "reversible": False})
-        self.assertEqual(entry["support"], "draft")
         self.assertEqual([n for n, _, _ in risky_steps(plan_of(entry, "ubuntu24"))], ["aapanel"])
 
     def test_the_acceptance_is_a_separate_typed_confirmation(self):

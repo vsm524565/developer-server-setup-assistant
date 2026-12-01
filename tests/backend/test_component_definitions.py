@@ -110,12 +110,12 @@ class RepositoryDefinitionTests(unittest.TestCase):
         # the owner's lab run on all six VMs (2026-11-18).
         self.assertEqual(support["docker"], {"supported"})
         self.assertEqual(support["docker_compose"], {"supported"})
-        # Grouped promotion (2026-12-01, promotion-matrix.json): every
-        # variant is supported except five held drafts. aaPanel keeps its
-        # broad apt/dnf fallbacks draft (AlmaLinux 10.3 stays supported),
-        # MongoDB keeps Debian 12 draft, and CyberPanel stays draft.
-        partial = {"aapanel", "mongodb"}
-        draft_only = {"cyberpanel"}
+        # Grouped promotion and panel hold closure (2026-12-01,
+        # promotion-matrix.json revision 2): every variant is supported
+        # except four held drafts. aaPanel keeps its broad apt and EL
+        # fallbacks draft, CyberPanel its dnf variant, MongoDB Debian 12.
+        partial = {"aapanel", "cyberpanel", "mongodb"}
+        draft_only = set()
         for component in partial:
             self.assertEqual(support[component], {"supported", "draft"}, component)
         for component in draft_only:

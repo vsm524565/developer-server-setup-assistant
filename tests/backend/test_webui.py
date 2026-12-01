@@ -6,6 +6,7 @@ import io
 import json
 import os
 import re
+import shutil
 import stat
 import tempfile
 import threading
@@ -72,6 +73,10 @@ class HttpBase(unittest.TestCase):
     lab-only draft gate); release mode is covered in test_webui_release."""
 
     TESTING = True
+    # The real tree has no draft-only component since the panel hold closure
+    # (2026-12-01), so the web UI runs on a copy of the definitions in which
+    # these components are draft only. Everything else is the real tree.
+    DRAFT_ONLY = ("cyberpanel",)
 
     @staticmethod
     def stored(plan):
@@ -81,7 +86,18 @@ class HttpBase(unittest.TestCase):
     def setUp(self):
         self.tmp = tempfile.TemporaryDirectory()
         self.addCleanup(self.tmp.cleanup)
-        self.config = Config(Path(self.tmp.name) / "webui", testing=self.TESTING)
+        definitions = None
+        if self.DRAFT_ONLY:
+            definitions = Path(self.tmp.name) / "definitions"
+            shutil.copytree(Path(__file__).resolve().parents[2] / "definitions", definitions)
+            definitions = definitions / "components"
+            for component in self.DRAFT_ONLY:
+                path = definitions / f"{component}.json"
+                data = json.loads(path.read_text())
+                for variant in data["variants"]:
+                    variant["support"] = "draft"
+                path.write_text(json.dumps(data))
+        self.config = Config(Path(self.tmp.name) / "webui", definitions_dir=definitions, testing=self.TESTING)
         # App() looks at stored plans when it starts: never the real state folder.
         patcher = mock.patch.dict(os.environ, {"XDG_STATE_HOME": str(Path(self.tmp.name) / "state")})
         patcher.start()
@@ -305,7 +321,7 @@ class WorkspaceCatalogTests(HttpBase):
         form = self.plan_form(body)
         self.assertIn("Selected (<span id=\"sel-count\" tabindex=\"-1\">0</span>)", form)
         self.assertEqual(re.findall(r'name="operation" value="(\w+)"', form), ["install", "adopt", "update", "remove"])
-        # CyberPanel stays draft after the grouped promotion (2026-12-01).
+        # CyberPanel: draft only in this fixture (HttpBase.DRAFT_ONLY).
         response, body = self.request("GET", "/servers/ubuntu24/apps?app=cyberpanel&sel=cyberpanel", cookie=cookie)
         form = self.plan_form(body)
         self.assertIn('<li>CyberPanel (OpenLiteSpeed)</li>', form)
@@ -399,7 +415,7 @@ class WorkspaceCatalogTests(HttpBase):
     def test_drafts_are_never_allowed_off_lab_or_for_other_operations(self):
         cookie = self.login()
         token = self.csrf(cookie)
-        # CyberPanel: a held draft since the grouped promotion (2026-12-01).
+        # CyberPanel: draft only in this fixture (HttpBase.DRAFT_ONLY).
         with mock.patch("bridge.components.run.make_plan", return_value=(b"{}", self.plan(["cyberpanel"], []))) as make, \
              mock.patch("bridge.components.run.save_plan"):
             self.request("POST", "/servers/prod1/plan", f"csrf={token}&component=cyberpanel&operation=install&allow_draft=1", cookie)

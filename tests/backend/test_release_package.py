@@ -27,6 +27,15 @@ def copy_definitions(target):
     return target
 
 
+def draft_everything(defs, component):
+    """A fixture: every variant of one component marked draft."""
+    path = defs / f"{component}.json"
+    data = json.loads(path.read_text())
+    for variant in data["variants"]:
+        variant["support"] = "draft"
+    path.write_text(json.dumps(data))
+
+
 class StripDraftsTests(unittest.TestCase):
 
     def setUp(self):
@@ -46,9 +55,19 @@ class StripDraftsTests(unittest.TestCase):
         self.assertEqual(set(after), {k for k, s in before.items() if s == "supported"})
         self.assertEqual({tuple(v) for v in report["removed_variants"]},
                          {k for k, s in before.items() if s == "draft"})
+        self.assertEqual({tuple(v) for v in report["removed_variants"]}, {
+            ("aapanel", "apt-vendor-installer"), ("aapanel", "dnf-vendor-installer"),
+            ("cyberpanel", "dnf-vendor-installer"), ("mongodb", "debian12-vendor")})
+        self.assertEqual(report["removed_components"], [], "every component has a released variant")
+        for variant in ("ubuntu2404-vendor-installer", "almalinux103-vendor-installer"):
+            self.assertIn(("aapanel", variant), after, "the exact-build variants ship")
+        self.assertIn(("cyberpanel", "apt-vendor-installer"), after)
+
+    def test_a_component_without_released_variants_is_removed(self):
+        draft_everything(self.defs, "cyberpanel")
+        report = release_definitions.strip_drafts(self.defs)
         self.assertEqual(report["removed_components"], ["cyberpanel"])
         self.assertFalse((self.defs / "cyberpanel.json").exists())
-        self.assertIn(("aapanel", "almalinux103-vendor-installer"), after, "the exact-build variant ships")
 
     def test_unchanged_definitions_keep_their_bytes(self):
         before = (self.defs / "nginx.json").read_bytes()
@@ -71,6 +90,7 @@ class StripDraftsTests(unittest.TestCase):
             release_definitions.strip_drafts(self.defs)
 
     def test_command_line_reports_what_it_removed(self):
+        draft_everything(self.defs, "cyberpanel")
         result = subprocess.run(["python3", "-m", "bridge.components.release_definitions", str(self.defs)],
                                 cwd=ROOT, capture_output=True, text=True, timeout=60)
         self.assertEqual(result.returncode, 0, result.stderr)
@@ -120,7 +140,8 @@ class PackageScriptTests(unittest.TestCase):
         self.assertIn(f"Version {version}", result.stdout)
         with tarfile.open(archive) as tar:
             names = tar.getnames()
-            self.assertNotIn(f"{name}/definitions/components/cyberpanel.json", names)
+            cyberpanel = json.load(tar.extractfile(f"{name}/definitions/components/cyberpanel.json"))
+            self.assertEqual([v["variant_id"] for v in cyberpanel["variants"]], ["apt-vendor-installer"])
             supports = set()
             for member in names:
                 if member.startswith(f"{name}/definitions/components/") and member.endswith(".json"):

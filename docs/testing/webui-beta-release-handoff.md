@@ -49,12 +49,13 @@ and neighboring releases and confirm that draft installs remain lab-only.
 
 ### Ubuntu 24.04 aaPanel
 
-The verified build has lab install and login evidence. The current variant
-still requires a lab target and explicit draft selection. For a fresh
-non-lab Ubuntu 24.04 target, review a separate exact-release promotion and
-verify the revised definitions before deployment. A live Apply needs
-approval for the named target and its reviewed plan. The current pilot
-withholds the login URL when the selected port differs from 8083.
+Promoted on 2026-12-01 (panel hold closure): Ubuntu 24.04 selects the
+supported exact `ubuntu2404-vendor-installer`, next to AlmaLinux 10.3.
+Ubuntu 22.04/26.04, Debian 12/13 and other EL releases (including Rocky
+10.2) keep the draft fallbacks: lab only, stripped from releases. The plan
+carries the Ubuntu 24.04 host-change disclosure, accepted by typing
+`aapanel-host-changes`. A live Apply still needs approval for the named
+target and its reviewed plan.
 
 ## Verified beta results
 

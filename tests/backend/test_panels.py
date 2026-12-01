@@ -5,7 +5,7 @@ The vendor installers are mocked scripts served by the mocked curl.
 The ten cases, one test each:
   1. every panel plans INSTALL on a supported, fresh server (action INSTALL
      since the grouped promotion, 2026-12-01; REVIEW for the held drafts:
-     aapanel's broad fallbacks and cyberpanel), with details {"panel", "reversible": false} and the
+     aapanel's broad dnf fallback and cyberpanel's dnf variant), with details {"panel", "reversible": false} and the
      "Not reversible" reason; hestia/cloudpanel have no dnf variant (BLOCKED)
   2. fresh-server blocks: a web/db/mail package installed; a non-empty
      install record; another panel's folder present; too little RAM; too
@@ -110,10 +110,11 @@ printf '%s\\n' "$r"; exit $rc""")
         return path.read_text() if path.exists() else ""
 
 
-# Held as draft by the grouped promotion (2026-12-01): on these hosts
-# (Ubuntu 24.04, AlmaLinux 10.0) aaPanel selects its broad apt/dnf
-# fallbacks, and every CyberPanel variant stays draft.
-HELD_DRAFT_PANELS = ("aapanel", "cyberpanel")
+# Held as draft (panel hold closure, 2026-12-01): on AlmaLinux 10.0
+# aaPanel selects its broad dnf fallback and CyberPanel its unverified dnf
+# variant. On Ubuntu 24.04 both select supported variants (aaPanel's exact
+# Ubuntu 24.04 variant, CyberPanel's apt variant).
+HELD_DRAFT_PANELS = {("dnf", "aapanel"), ("dnf", "cyberpanel")}
 
 
 class PlanTests(PanelServer):
@@ -128,14 +129,13 @@ class PlanTests(PanelServer):
                         self.assertEqual(entry["decision"], "BLOCKED", "Debian/Ubuntu only")
                         continue
                     self.assertEqual(entry["decision"], "INSTALL", entry["reasons"])
-                    held = panel in HELD_DRAFT_PANELS
+                    held = (manager, panel) in HELD_DRAFT_PANELS
                     self.assertEqual((entry["support"], entry["action"]),
                                      ("draft", "REVIEW") if held else ("supported", "INSTALL"))
                     expected_details = {"panel": panel, "reversible": False}
-                    if manager == "dnf" and panel == "aapanel":
-                        dnf_variant = next(v for v in load(panel)["variants"]
-                                           if v["platform"]["package_manager"] == "dnf")
-                        expected_details["disclosure"] = dnf_variant["install_disclosure"]
+                    selected = next(v for v in load(panel)["variants"] if v["variant_id"] == entry["variant_id"])
+                    if "install_disclosure" in selected:
+                        expected_details["disclosure"] = selected["install_disclosure"]
                     self.assertEqual(entry["details"], expected_details)
                     self.assertTrue(any("Not reversible" in r for r in entry["reasons"]))
 
@@ -209,6 +209,31 @@ class InstallTests(PanelServer):
         self.assertNotIn("S3cretFromVendor", journal)
         record = json.loads((self.root / "var/lib/dssa/installed.json").read_text())
         self.assertEqual(record["components"]["aapanel"]["how"], "installed")
+
+    def test_cyberpanel_installer_does_not_inherit_sudo_metadata(self):
+        definition = load("cyberpanel")
+        url = definition["variants"][0]["steps"][0]["url"]
+        script = installer(FOLDER["cyberpanel"]).replace(
+            "#!/bin/bash\n",
+            "#!/bin/bash\nif env | grep -q '^SUDO_'; then exit 1; fi\n"
+            "echo \"Running SQL: GRANT ALL ON *.* TO 'root'@'localhost' "
+            "IDENTIFIED BY 'SyntheticDatabaseSecret'\"\n"
+            "echo \"Retry failed: identified   by 'AnotherSyntheticSecret'\" >&2\n",
+            1,
+        )
+        self.write("installers.json", {url: script})
+        code, result, run = self.install_definition(
+            definition,
+            prelude="export SUDO_COMMAND=bash SUDO_USER=operator SUDO_UID=1000 SUDO_GID=1000 SUDO_TTY=/dev/pts/0 "
+                    "SUDO_HOME=/home/operator",
+        )
+        self.assertEqual(code, 0, run.stderr)
+        self.assertEqual(result["outcome"], "installed")
+        self.assertEqual((self.state / "installer_args.txt").read_text().split(), ["-v", "ols", "-p", "r"])
+        output = run.stdout + run.stderr + self.journal()
+        self.assertIn("[Database credential command hidden by DSSA]", output)
+        self.assertNotIn("SyntheticDatabaseSecret", output)
+        self.assertNotIn("AnotherSyntheticSecret", output)
 
     def test_4_hestia_gets_fqdn_and_a_generated_password(self):
         self.serve("hestia")

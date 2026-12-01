@@ -182,6 +182,27 @@ process arguments and environments. The exit-zero refusal probes (`/ab`,
 done:** a hand login with the stored password on these four builds, and a
 first full DSSA Apply with the entries enabled.
 
+## Supported scope (panel hold closure, 2026-12-01)
+
+Only releases with a first enabled DSSA Apply and an operator hand login
+are supported. Each supported release is also on the allowlist above:
+
+| Variant | Releases | Support |
+| --- | --- | --- |
+| `ubuntu2404-vendor-installer` | Ubuntu 24.04 | supported, with an apt host-change disclosure |
+| `apt-vendor-installer` | Ubuntu 22.04, 26.04; Debian 12, 13 | draft (unchanged fallback) |
+| `almalinux103-vendor-installer` | AlmaLinux 10.3 | supported, dnf disclosure |
+| `dnf-vendor-installer` | AlmaLinux/Rocky 9 and 10, including Rocky 10.2 | draft (unchanged fallback) |
+
+The Ubuntu 24.04 disclosure states what was observed there (ufw stayed
+active and the panel port was reachable from another host) and that the
+firewall rules were not compared before and after; approval needs
+`aapanel-host-changes` typed. Ubuntu 22.04/26.04, Debian 13 and Rocky 10.2
+are allowlisted and passed the adapter, but stay draft until their first
+enabled DSSA Apply and hand login. Debian 12 is not allowlisted. The
+allowlist was not changed; `tests/backend/test_aapanel_promotion.py` keeps
+every supported release on it.
+
 ## Required before enabling
 
 - **Page marker (observed, 2026-11-28):** one approved, read-only loopback

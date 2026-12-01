@@ -1,10 +1,12 @@
 """Grouped Draft-to-Supported promotion (2026-12-01).
 
 Source: dssa-lab-evidence/grouped-promotion-review/promotion-matrix.json
-(96 variants in 39 components: 21 already supported, 70 promoted by
-group: 42 OS-repository, 20 vendor-repository, 8 control-panel; 5 held).
-Only "support" changed. The held drafts keep the lab-only gate, and the
-platforms no variant declares stay BLOCKED.
+(first review: 96 variants in 39 components, 21 already supported, 70
+promoted by group, 5 held). The panel hold closure (same day, revision 2)
+promoted CyberPanel's apt variant and added an exact Ubuntu 24.04 aaPanel
+variant ahead of the unchanged draft fallbacks: 97 variants, 93 supported,
+4 held drafts. The held drafts keep the lab-only gate, and the platforms no
+variant declares stay BLOCKED.
 """
 
 import json
@@ -17,11 +19,10 @@ from tests.backend.test_journal_rollback import PLAN_A
 from tests.backend.test_panels import PanelServer
 
 HELD_DRAFTS = {
-    ("aapanel", "apt-vendor-installer"),   # adapter gate narrower than declared scope
-    ("aapanel", "dnf-vendor-installer"),
-    ("cyberpanel", "apt-vendor-installer"),  # needs the uncommitted journal.sh SUDO_* strip
-    ("cyberpanel", "dnf-vendor-installer"),
-    ("mongodb", "debian12-vendor"),        # no Debian 12 lab run for its repository
+    ("aapanel", "apt-vendor-installer"),     # Ubuntu 22.04/26.04, Debian 12/13: no enabled Apply + hand login yet
+    ("aapanel", "dnf-vendor-installer"),     # every EL 9/10 release but AlmaLinux 10.3 (incl. Rocky 10.2)
+    ("cyberpanel", "dnf-vendor-installer"),  # no DNF run; AlmaLinux 10 upstream installer caveat
+    ("mongodb", "debian12-vendor"),          # deferred: no Debian 12 lab run for its repository
 }
 PANELS = ("aapanel", "cyberpanel", "hestia", "cloudpanel", "cpanel", "plesk", "directadmin")
 DEFAULT_HOST = {"apt": ("ubuntu", "24.04"), "dnf": ("almalinux", "10.0")}
@@ -53,6 +54,7 @@ PROMOTED = (
 PROMOTED_PANELS = (
     ("cloudpanel", "apt"), ("hestia", "apt"), ("cpanel", "apt"), ("cpanel", "dnf"),
     ("plesk", "apt"), ("plesk", "dnf"), ("directadmin", "apt"), ("directadmin", "dnf"),
+    ("cyberpanel", "apt"),
 )
 BLOCKED = (
     ("mongodb", "apt", "ubuntu", "26.04"), ("mongodb", "apt", "debian", "13"),
@@ -82,14 +84,16 @@ def host_of(variant):
 
 class MatrixTests(PanelServer):
 
-    def test_support_matches_the_matrix_for_all_96_variants(self):
+    def test_support_matches_the_matrix_for_all_97_variants(self):
         seen = {(c, v["variant_id"]): v["support"] for c, v in all_variants()}
-        self.assertEqual(len(seen), 96)
+        self.assertEqual(len(seen), 97)
         self.assertEqual(len({c for c, _ in seen}), 39)
         self.assertEqual({k for k, s in seen.items() if s == "draft"}, HELD_DRAFTS)
-        self.assertEqual(sum(s == "supported" for s in seen.values()), 91)
-        # The aaPanel exact-build variant stays supported (adapter gate unchanged).
-        self.assertEqual(seen[("aapanel", "almalinux103-vendor-installer")], "supported")
+        self.assertEqual(sum(s == "supported" for s in seen.values()), 93)
+        # The aaPanel exact-build variants (adapter allowlist unchanged).
+        for variant in ("ubuntu2404-vendor-installer", "almalinux103-vendor-installer"):
+            self.assertEqual(seen[("aapanel", variant)], "supported", variant)
+        self.assertEqual(seen[("cyberpanel", "apt-vendor-installer")], "supported")
 
     def test_python_and_bash_validators_accept_every_definition(self):
         for path in sorted(DEFS.glob("*.json")):

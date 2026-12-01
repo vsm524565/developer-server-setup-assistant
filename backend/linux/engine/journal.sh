@@ -993,7 +993,9 @@ _tx_exec_swap_file() {
 # not reach the run log. The panels keep their own copy (bt default,
 # /etc/cyberpanel/adminPass).
 _tx_redact_passwords() {
-    sed -u -E 's/((pass(word|wd)?)([^:=]*[:=]|[^[:alnum:]]+will be set to)[[:space:]]*)(\x1b\[[0-9;]*m)?[^[:space:]].*$/\1[hidden by DSSA]/I'
+    # Installers can also echo SQL commands and retry messages containing
+    # authentication clauses. Discard the entire line to avoid partial leaks.
+    sed -u -E -e '/identified[[:space:]]+by[[:space:]]/I c\[Database credential command hidden by DSSA]' -e 's/((pass(word|wd)?)([^:=]*[:=]|[^[:alnum:]]+will be set to)[[:space:]]*)(\x1b\[[0-9;]*m)?[^[:space:]].*$/\1[hidden by DSSA]/I'
 }
 
 # Replace {fqdn} and {password} in one installer argument or env value.
@@ -1058,6 +1060,17 @@ _tx_exec_vendor_installer() {
 
     mapfile -t envs < <(jq -r '(.env // {}) | to_entries[] | "\(.key)=\(.value)"' <<< "$step")
     mapfile -t args < <(jq -r '(.args // [])[]' <<< "$step")
+    if [[ "$component" == cyberpanel ]]; then
+        # CyberPanel requires UID 0 and rejects the sudo invocation metadata
+        # absent from the root login shell its documentation recommends
+        # (lab run 7d4da273: "Not running as root user - SUDO detected").
+        # Every SUDO_* name actually set is removed: sudo and sudo-rs
+        # releases differ in which ones they export (SUDO_HOME, SUDO_TTY).
+        local name
+        while IFS= read -r name; do
+            [[ "$name" == SUDO_* ]] && envs=(-u "$name" "${envs[@]}")
+        done < <(compgen -e)
+    fi
     if [[ "$component" == aapanel ]]; then
         # aaPanel's installer prints the panel login (URL, user, password).
         # Discard all of it; the access hook reports fixed diagnostics.

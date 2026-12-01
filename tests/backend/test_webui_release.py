@@ -72,7 +72,7 @@ class ReleaseTests(ReleaseBase):
 
     def test_catalog_has_no_draft_only_component_and_no_draft_chip(self):
         ids = {a["id"] for a in self.app.catalog()}
-        self.assertNotIn("cyberpanel", ids, "every CyberPanel variant is a draft")
+        self.assertNotIn("cyberpanel", ids, "draft only in this fixture (HttpBase.DRAFT_ONLY)")
         self.assertIn("aapanel", ids, "aaPanel has a supported variant")
         self.assertFalse(any(a["draft"] for a in self.app.catalog()))
         cookie = self.login()

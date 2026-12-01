@@ -45,8 +45,11 @@ NODE = node_binary()
 
 
 class FrontendBase(unittest.TestCase):
-    """The Python pages and API, and the Node.js frontend in front of them."""
+    """The Python pages and API, and the Node.js frontend in front of them.
+    DRAFT_ONLY: components marked draft only in a copy of the definitions
+    (the real tree has none since the panel hold closure, 2026-12-01)."""
     TESTING = False
+    DRAFT_ONLY = ()
 
     def setUp(self):
         self.tmp = tempfile.TemporaryDirectory()
@@ -55,7 +58,16 @@ class FrontendBase(unittest.TestCase):
         patcher = mock.patch.dict(os.environ, {"XDG_STATE_HOME": str(base / "state")})
         patcher.start()
         self.addCleanup(patcher.stop)
-        self.config = Config(base / "webui", testing=self.TESTING)
+        definitions = None
+        if self.DRAFT_ONLY:
+            shutil.copytree(ROOT / "definitions", base / "definitions")
+            definitions = base / "definitions/components"
+            for component in self.DRAFT_ONLY:
+                data = json.loads((definitions / f"{component}.json").read_text())
+                for variant in data["variants"]:
+                    variant["support"] = "draft"
+                (definitions / f"{component}.json").write_text(json.dumps(data))
+        self.config = Config(base / "webui", definitions_dir=definitions, testing=self.TESTING)
         self.app = App(self.config)
         self.app.users.add("alice", PASSWORD)
         self.config.inventory.write_text("{}")
@@ -474,6 +486,7 @@ class FrontendIntegrationTests(FrontendBase):
 class TestingModeParityTests(FrontendBase):
     """Testing mode: lab servers and draft components, on both sides."""
     TESTING = True
+    DRAFT_ONLY = ("cyberpanel",)
 
     def test_add_form_has_the_lab_box_in_testing(self):
         _, cookie = self.login()

@@ -11,6 +11,22 @@
   root before the password. Needs a decision: an input-wait limit in the
   runner, a Stop control for the run's owner, or both.
 
+- [LOW] Panel hold closure (2026-12-01) still to observe: aaPanel's first
+  enabled Apply and hand login on Debian 13 and Rocky 10.2 (and later
+  Ubuntu 22.04/26.04) before their exact variants are promoted; a ufw rule
+  comparison on Ubuntu 24.04; a CyberPanel install on AlmaLinux (its dnf
+  variant stays draft) and on Ubuntu 22.04 and 26.04 (promoted with the apt
+  group on the Ubuntu 24.04 evidence). Record plan IDs in the matrix.
+
+- [LOW] CyberPanel's installer output redaction hides whole lines with
+  `IDENTIFIED BY` and values after `password`/`passwd`/`pass` labels. A
+  command-line form such as `mysql -uroot -pSECRET` is not matched. No such
+  line was observed; extend the filter if a lab run shows one.
+
+- [LOW] MongoDB `debian12-vendor` is deferred future scope (owner decision
+  2026-12-01): it stays draft and is stripped from releases until a Debian
+  12 lab run covers its repository (`repo.mongodb.org/apt/debian`).
+
 - [LOW] `backend/linux/engine/update.sh` still streams package upgrade
   output. Review whether OpenLiteSpeed or Elasticsearch upgrade scripts
   can emit credentials before claiming upgrade-output confidentiality;
