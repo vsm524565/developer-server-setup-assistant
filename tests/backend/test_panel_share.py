@@ -134,6 +134,12 @@ class PanelReportTests(HttpBase):
                              return_value=[{"target_id": "web1", "host": "192.0.2.10"}])
         patcher.start()
         self.addCleanup(patcher.stop)
+        # The host keys this machine has pinned, per server (ssh-keygen -F).
+        self.pins = {"web1": {"SHA256:x"}}
+        for method in ("pinned_keys", "listed_keys"):  # authorizing (ssh-keygen) and listing (Python) reads
+            patcher = mock.patch.object(App, method, side_effect=lambda target: self.pins.get(target, set()))
+            patcher.start()
+            self.addCleanup(patcher.stop)
         self.plan = {"plan_id": self.PID, "target": {"target_id": "web1", "host_key_sha256": "SHA256:x"},
                      "operation": "install", "package_manager": "apt", "created_at": "t",
                      "runnable": ["cyberpanel"],
@@ -181,6 +187,7 @@ class PanelReportTests(HttpBase):
         self.assertIn("<dt>Reveal limit</dt><dd>10 reveals</dd>", body)
         self.assertIn("/root/.dssa/cyberpanel-password", body)
         self.assertIn(f'action="/plans/{self.PID}/share"', body, "the owner can replace a link that stopped")
+        self.assertIn('<option value="saved:web1">web1 (saved server)</option>', body)
         self.assertNotIn("SyntheticPanelSecret1", body)
         self.assertNotIn("R" * 43, body)
 
@@ -195,7 +202,7 @@ class PanelReportTests(HttpBase):
         self.assertNotIn("/share", body)
         token = __import__("re").search(r'name="csrf" value="([^"]+)"', body).group(1)
         with self.page():
-            response, body = self.request("POST", f"/plans/{self.PID}/share", f"csrf={token}", bob)
+            response, body = self.request("POST", f"/plans/{self.PID}/share", f"csrf={token}&connection=saved:web1", bob)
         self.assertEqual(response.status, 400)
         self.assertIn("Only the user who installed the panel can make a new password link.", body)
 
@@ -212,6 +219,14 @@ class PanelReportTests(HttpBase):
                 self.assertNotIn(self.LINK, body)
                 self.assertIn(f'action="/plans/{self.PID}/share"', body)
                 self.assertIn("It does not change the panel password.", body)
+
+    def test_without_an_eligible_connection_the_owner_is_told_to_connect_again(self):
+        self.save()
+        self.share(state="failed", reason="network")
+        self.pins = {"web1": {"SHA256:another"}}  # pinned key is not the plan's: not offered
+        _, body = self.read(self.login())
+        self.assertNotIn(f'action="/plans/{self.PID}/share"', body)
+        self.assertIn("connect to this server again", body)
 
     def test_a_login_that_is_not_exactly_cyberpanels_is_not_shown(self):
         for access in ({**CYBER_ACCESS, "port": 8443}, {**CYBER_ACCESS, "username": "root"},
@@ -250,7 +265,7 @@ class PanelReportTests(HttpBase):
         self.app.jobs = FakeJobs()
         with self.page(), mock.patch.object(App, "targets",
                                             return_value=[{"target_id": "web1", "host": "192.0.2.10"}]):
-            job = self.app.start_reshare(OWNER, self.PID)
+            job = self.app.start_reshare(OWNER, self.PID, "saved:web1")
         self.assertEqual(job.kind, "share")
         self.assertEqual(job.argv[2:], ["share", "web1", self.PID, "SHA256:x"])
         self.assertTrue(Path(job.env["DSSA_SHARE_PUBKEY_FILE"]).read_text().startswith("-----BEGIN PUBLIC KEY"))
@@ -267,7 +282,7 @@ class PanelReportTests(HttpBase):
         with self.page(), mock.patch.object(App, "targets", return_value=[{"target_id": "web1", "host": "h"}]), \
                 mock.patch.object(self.app.shares, "remote_state", return_value="available"):
             with self.assertRaisesRegex(Exception, "still works"):
-                self.app.start_reshare(OWNER, self.PID)
+                self.app.start_reshare(OWNER, self.PID, "saved:web1")
         self.assertEqual(self.app.jobs.started, [])
 
     def test_nothing_secret_reaches_the_audit_log(self):

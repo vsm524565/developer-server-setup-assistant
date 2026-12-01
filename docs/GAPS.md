@@ -11,12 +11,17 @@
   root before the password. Needs a decision: an input-wait limit in the
   runner, a Stop control for the run's owner, or both.
 
-- [MEDIUM] Panel password-link recovery after temporary access ends still
-  requires implementation: successful Apply automatically ends that access,
-  the historical report offers no renewal, and reconnecting does not bind
-  the old plan to the new connection. Provide owner-authorized recovery
-  through a newly verified connection without rotating the stored password;
-  root-file retrieval is only a fallback, not the intended developer flow.
+- [LOW] Recovery review discovery emits ResourceWarning for unclosed file
+  handles after adding ShareStore controller locks. Ensure App test teardown
+  explicitly detaches the store; retain locks for the live controller lifetime.
+
+- [MEDIUM] Panel password-link recovery (implemented 2026-12-01, not yet
+  verified live): the recorded owner picks a saved server or one of their
+  own live temporary connections whose pinned host key is the plan's; the
+  original plan is not rebound; ownership, validity and pinning are checked
+  again right before the share run, which holds the connection. Still to
+  verify in a browser after an owner-approved deployment: reconnect ->
+  report -> new link -> reveal -> panel sign-in.
 
 - [MEDIUM] Panel credentials (2026-12-01) are verified with a stand-in
   CyberPanel and a local Secret Share fixture only. Still live: the

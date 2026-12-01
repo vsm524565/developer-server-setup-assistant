@@ -16,8 +16,11 @@ Security (docs/design/web-ui.md):
 - Every action is appended to the web UI's audit log with the user name.
 """
 
+import base64
+import binascii
 import contextlib
 import hashlib
+import hmac
 import html
 import json
 import os
@@ -25,6 +28,7 @@ import re
 import secrets
 import shutil
 import ssl
+import subprocess
 import threading
 import time
 import urllib.parse
@@ -122,6 +126,12 @@ class App:
         # Owner-only Secret Share links for aaPanel (private, owner-scoped).
         self.shares = secret_share.ShareStore(config.home / "secret-shares")
         self.lock = threading.Lock()
+        # Links a restart left half made fail as "interrupted", unless another
+        # controller shares this folder (its runs may be in progress).
+        try:
+            self.shares.attach()
+        except OSError:
+            pass  # never in the way of the web UI starting
         self.load_temporary()
         self.load_plan_owners()
         if upgrade:  # plan-owners --dry-run looks without writing
@@ -1317,38 +1327,146 @@ class App:
         thread.start()
         return thread
 
-    def start_reshare(self, user, plan_id):
-        """The recorded owner's recovery for a failed or expired link: the
-        server seals the panel's stored password again (never a new one)
-        for a new link, through the plan's own connection."""
+    def share_connections(self, user, plan):
+        """Connections the link's recorded owner may choose for a new link
+        (no plan is rebound): a saved server, or one of the owner's own
+        temporary connections that stays valid for a while, whose pinned
+        host key is the plan's. A matching key alone is not enough: the
+        connection's owner and validity are checked too, here and again
+        right before the run (verify_share_connection)."""
 
+        key = plan["target"]["host_key_sha256"]
+        now = time.time()
+        with self.lock:
+            temporary = [dict(m) for m in self.temporary.values()
+                         if m.get("owner") == user and not m.get("ending") and m.get("tag") and m.get("target_id")
+                         and isinstance(m.get("expires"), (int, float)) and m["expires"] - now >= TEMP_MARGIN]
+        out = []
+        for entry in self.targets():
+            target = entry["target_id"]
+            if target not in self.temporary and key in self.listed_keys(target):
+                out.append({"id": f"saved:{target}", "target": target, "tag": None,
+                            "label": f"{target} (saved server)"})
+        for meta in temporary:
+            if key in self.listed_keys(meta["target_id"]):
+                ends = time.strftime("%H:%M UTC", time.gmtime(meta["expires"]))
+                out.append({"id": f"temp:{meta['tag']}", "target": meta["target_id"], "tag": meta["tag"],
+                            "label": f"{meta['target_id']} (this setup only, access ends {ends})"})
+        return out
+
+    def listed_keys(self, target):
+        """For listing only (no process is started, reading history stays
+        offline): the fingerprints pinned for a server, read in Python.
+        The run is authorized by pinned_keys (ssh-keygen), as approval is."""
+        try:
+            host = self.host_of(target)
+        except (run.RunError, KeyError, TypeError):
+            return set()  # an incomplete entry is never offered
+        if not isinstance(host, str) or not host:
+            return set()
+        path = self.access(target).get("known_hosts") or str(Path.home() / ".ssh/known_hosts")
+        return known_hosts_fingerprints(path, host)
+
+    def pinned_keys(self, target):
+        """The host key fingerprints this machine has pinned for a server."""
+        try:
+            return known_host_fingerprints(self.host_of(target), **self.access(target))
+        except (run.RunError, KeyError, TypeError, OSError, ValueError, subprocess.SubprocessError):
+            return set()
+
+    def verify_share_connection(self, user, plan, choice):
+        """Ownership, current validity and pinning of the chosen connection.
+        Callers hold self.lock; refuses with ApprovalError."""
+
+        target, tag = choice["target"], choice["tag"]
+        meta = self.temporary.get(target)
+        if tag is None:
+            if meta is not None or not any(e["target_id"] == target for e in self.targets()):
+                raise ApprovalError(f"{target} is no longer a saved server; choose another connection.")
+        else:
+            if (meta is None or meta.get("tag") != tag or meta.get("owner") != user or meta.get("ending")):
+                raise ApprovalError("That connection has ended or is not yours; connect again and choose it.")
+            if meta["expires"] - time.time() < TEMP_MARGIN:
+                raise ApprovalError(f"Access to {target} ends in under {TEMP_MARGIN // 60} minutes; "
+                                    "connect again for a new link.")
+        if plan["target"]["host_key_sha256"] not in self.pinned_keys(target):
+            raise ApprovalError(f"The host key pinned for {target} is not the one this panel was installed "
+                                "on, so nothing was read there.")
+
+    def start_reshare(self, user, plan_id, connection):
+        """The recorded owner's new password link (the earlier one failed,
+        expired or is used up), through a connection the owner chose now:
+        the server seals the panel's stored password again (never a new
+        one). The original plan keeps its owner and binding; the chosen
+        connection is held against cleanup from here until the run ends."""
+
+        if not secret_share.PLAN_ID_RE.fullmatch(plan_id):
+            raise ValueError("Invalid plan ID.")
         if self.shares.for_owner(plan_id, user) is None:
             raise ApprovalError("Only the user who installed the panel can make a new password link.")
-        with self.bound_action(user, plan_id) as action:
-            target, key = action.target, action.plan["target"]["host_key_sha256"]
+        _, plan, _ = run.load_plan(plan_id)
+        if not self.may_see(user, plan["target"]["target_id"], plan_id=plan_id) and \
+                (self.plan_owners.get(plan_id) or {}).get("owner") != user:
+            raise ApprovalError("Only the user who installed the panel can make a new password link.")
+        choice = next((c for c in self.share_connections(user, plan) if c["id"] == connection), None)
+        if choice is None:
+            raise ApprovalError("Choose one of your current connections to this server for the new link.")
+        target, key = choice["target"], plan["target"]["host_key_sha256"]
+        with self.lock:
+            self.verify_share_connection(user, plan, choice)
+            self.actions[target] = self.actions.get(target, 0) + 1  # held: access cannot end
+        renewed = False
+        try:
             try:
-                public = self.shares.renew(plan_id, user, action.tag, self.shares.still_available)
+                public = self.shares.renew(plan_id, user, choice["tag"], self.shares.still_available)
             except ValueError as error:
                 raise ApprovalError(str(error)) from None
-            env = dict(action.env, DSSA_SHARE_PUBKEY_FILE=str(public))
+            renewed = True
+            env = dict(self.env(target), DSSA_SHARE_PUBKEY_FILE=str(public))
             with self.lock:
-                self.still_bound(action)
                 job = None
                 try:
+                    # Again, right before the run: still the owner's, valid and pinned.
+                    self.verify_share_connection(user, plan, choice)
                     job = Job("share", ["bash", str(run.RUN_SCRIPT), "share", target, plan_id, key], env,
                               plan_id, target, user,
                               lambda job: self.start_share(user, plan_id, target, job))
-                    self.audit(user, "secret_share_renew", plan_id=plan_id, target=target, job=job.id)
+                    self.audit(user, "secret_share_renew", plan_id=plan_id, target=target, job=job.id,
+                               **({"connection": choice["tag"]} if choice["tag"] else {}))
+                except ApprovalError:
+                    self.shares.retire(plan_id, "not_started")
+                    raise
                 except Exception as error:
-                    self.retire_share(plan_id)
+                    self.shares.retire(plan_id, "not_started")
                     raise self.start_failed(user, "share", plan_id, target, job and job.id, error, None,
                                             False, "preparing the run") from None
                 try:
-                    return self.jobs.start(job)
+                    return self.jobs.start(job)  # the running job holds the connection from here
                 except JobStartError as error:
-                    self.retire_share(plan_id)
+                    self.shares.retire(plan_id, "not_started")
                     raise self.start_failed(user, "share", plan_id, target, job.id, error, None,
                                             error.launched, "starting the run", error.stopped) from None
+        except BaseException:
+            if renewed:
+                try:
+                    self.shares.retire(plan_id, "not_started")  # never a usable key left behind
+                except Exception:
+                    pass
+            raise
+        finally:
+            with self.lock:
+                left = self.actions.get(target, 1) - 1
+                if left:
+                    self.actions[target] = left
+                else:
+                    self.actions.pop(target, None)
+
+    def may_see_job(self, user, job):
+        """A run's visibility, as may_see, except that a password-link run
+        (kind "share") is only its starter's, even on a saved server."""
+        if getattr(job, "kind", None) == "share" and job.user != user:
+            return False
+        return self.may_see(user, job.target, job.plan_id, job.user)
 
     def start_apply(self, user, plan_id, on_finish=None):
         """Like main.step_apply: log in first, then use the approval, then run."""
@@ -1688,6 +1806,41 @@ SAVED_SUMMARY_LIMIT = 1 << 20
 PANEL_PASSWORD_FILE = {"aapanel": "/root/.dssa/aapanel-password", "cyberpanel": "/root/.dssa/cyberpanel-password"}
 
 
+def known_hosts_fingerprints(path, host):
+    """SHA256 fingerprints of the keys a known_hosts file pins for host,
+    plain or hashed (|1|salt|hash) entries; markers (@revoked,
+    @cert-authority), patterns and malformed lines are not pins."""
+
+    out = set()
+    try:
+        with open(path, encoding="utf-8", errors="replace") as handle:
+            lines = handle.read(1 << 20).splitlines()
+    except OSError:
+        return out
+    for line in lines:
+        parts = line.split()
+        if len(parts) < 3 or parts[0].startswith(("#", "@")):
+            continue
+        names, blob = parts[0], parts[2]
+        if names.startswith("|1|"):
+            try:
+                _, _, salt, digest = names.split("|", 3)
+                expected = hmac.new(base64.b64decode(salt), host.encode(), hashlib.sha1).digest()
+                matched = hmac.compare_digest(base64.b64decode(digest), expected)
+            except (ValueError, binascii.Error):
+                matched = False
+        else:
+            matched = host in names.split(",")
+        if not matched:
+            continue
+        try:
+            raw = base64.b64decode(blob, validate=True)
+        except (ValueError, binascii.Error):
+            continue
+        out.add("SHA256:" + base64.b64encode(hashlib.sha256(raw).digest()).decode().rstrip("="))
+    return out
+
+
 def share_when(expires):
     """A stored expiry (milliseconds) as UTC text, or None."""
     if not secret_share.valid_expiry(expires):
@@ -1703,8 +1856,9 @@ def share_html(share, recovery=None, panel="aapanel"):
     there is none, and the owner's recovery action (fixed texts).
 
     share: the owner's record (None for anyone else). recovery: None, or
-    {"csrf": hidden field, "plan_id": ..., "possible": bool}; offered only
-    with a record, so only to the recorded owner."""
+    {"csrf": hidden field, "plan_id": ..., "connections": [{"id", "label"}]}
+    (the owner's eligible connections); offered only with a record, so only
+    to the recorded owner."""
 
     path = PANEL_PASSWORD_FILE.get(panel, PANEL_PASSWORD_FILE["aapanel"])
     fallback = f'The password is also stored root-only in <code>{esc(path)}</code> on the server.'
@@ -1716,11 +1870,15 @@ def share_html(share, recovery=None, panel="aapanel"):
     def recover(label):
         if not recovery:
             return ""
-        if not recovery.get("possible"):
-            return ('<p class="hint">A new link needs the server connection, and this temporary connection '
-                    'has ended. Connect again only if you need it; the password stays in the file above.</p>')
+        choices = recovery.get("connections") or []
+        if not choices:
+            return ('<p class="hint">To make a new link, connect to this server again (Add server; '
+                    '"this setup only" is enough). Your connection is offered here once its host key is the '
+                    'one this panel was installed on.</p>')
+        options = "".join(f'<option value="{esc(c["id"])}">{esc(c["label"])}</option>' for c in choices)
         return (f'<form method="post" action="/plans/{esc(recovery["plan_id"])}/share" class="inline">'
-                f'{recovery["csrf"]}<button>{esc(label)}</button></form>'
+                f'{recovery["csrf"]}<label>Through <select name="connection" required>{options}</select></label> '
+                f'<button>{esc(label)}</button></form>'
                 '<p class="hint">DSSA reads the stored password on the server again and makes a new link with '
                 'the same limits. It does not change the panel password.</p>')
 
@@ -2235,9 +2393,16 @@ class Handler(BaseHTTPRequestHandler):
                     host = self.app.host_of(target)
                 except run.RunError:
                     host = None
-            recovery = {"csrf": csrf(session), "plan_id": plan_id, "possible": True}
-            body += saved_run_report(plan_id, plan, host, share, recovery)
+            body += saved_run_report(plan_id, plan, host, share, self.recovery(session, plan_id, plan, share))
         self.send_html(page("Plan", body, session))
+
+    def recovery(self, session, plan_id, plan, share):
+        """The owner's choice of connection for a new password link (only
+        with the owner's own record; nothing is computed for anyone else)."""
+        if share is None:
+            return None
+        return {"csrf": csrf(session), "plan_id": plan_id,
+                "connections": self.app.share_connections(session["user"], plan)}
 
     def historical_plan_page(self, session, plan_id, plan):
         """Read-only: the plan as stored and its saved result, without SSH,
@@ -2248,9 +2413,8 @@ class Handler(BaseHTTPRequestHandler):
         # Authorized by plan_page (recorded owner) before this reads anything.
         # Offline: the owner's private Secret Share record, if one exists.
         share = self.app.shares.for_owner(plan_id, session["user"])
-        recovery = {"csrf": csrf(session), "plan_id": plan_id, "possible": False}
         body = plan_summary(plan, not self.app.config.testing) + saved_run_report(
-            plan_id, plan, self.app.connection_host(plan_id), share, recovery)
+            plan_id, plan, self.app.connection_host(plan_id), share, self.recovery(session, plan_id, plan, share))
         body += (f'<p class="notice" role="status">This plan was made on an earlier temporary connection to '
                  f'<b>{esc(target)}</b>{" before ownership was recorded" if legacy else ", which has ended"}. '
                  f'You can read it and its saved run report here, but it cannot be approved, applied, '
@@ -2291,7 +2455,7 @@ class Handler(BaseHTTPRequestHandler):
         rows = "".join(
             f'<tr><td><a href="/jobs/{j.id}">{esc(j.id)}</a></td><td>{esc(j.kind)}</td><td>{esc(j.target)}</td>'
             f'<td>{esc(j.user)}</td><td>{"running" if j.finished is None else esc(j.code)}</td></tr>'
-            for j in self.app.jobs.recent() if self.app.may_see(session["user"], j.target, j.plan_id, j.user))
+            for j in self.app.jobs.recent() if self.app.may_see_job(session["user"], j))
         self.send_html(page("Runs", f'<table><tr><th>Run</th><th>Kind</th><th>Server</th><th>By</th>'
                                     f'<th>Exit</th></tr>{rows}</table>', session))
 
@@ -2309,7 +2473,7 @@ class Handler(BaseHTTPRequestHandler):
 
     def visible_job(self, session, job_id):
         job = self.app.jobs.get(job_id) if JOB_ID_RE.fullmatch(job_id) else None
-        if job is None or not self.app.may_see(session["user"], job.target, job.plan_id, job.user):
+        if job is None or not self.app.may_see_job(session["user"], job):
             return None
         return job
 
@@ -2378,7 +2542,8 @@ class Handler(BaseHTTPRequestHandler):
                 if action in ("report", "resume"):
                     return self.redirect(f"/jobs/{self.app.start_remote(user, action, plan_id).id}")
                 if action == "share":
-                    return self.redirect(f"/jobs/{self.app.start_reshare(user, plan_id).id}")
+                    job = self.app.start_reshare(user, plan_id, form.get("connection", ""))
+                    return self.redirect(f"/jobs/{job.id}")
             if len(parts) == 4 and parts[1] == "batches" and parts[2] in self.app.batches:
                 if parts[3] == "approve":
                     self.app.approve_batch(user, parts[2], self.typed(form))

@@ -34,6 +34,8 @@ transaction).
 """
 
 import base64
+import contextlib
+import fcntl
 import json
 import os
 import re
@@ -69,6 +71,7 @@ FAILURES = {
     "decrypt": "The encrypted password from the server could not be read.",
     "interrupted": "An earlier attempt was interrupted; no second link was made.",
     "not_delivered": "The server did not return an encrypted password, so no link was made.",
+    "not_started": "The request for a new link did not start; nothing was read on the server.",
 }
 SERVICE_STATES = {"available", "redeemed", "expired", "revoked", "missing"}
 # A stored expiry (milliseconds) is shown only inside this range.
@@ -108,8 +111,95 @@ class ShareStore:
         self.context = context  # None: the system's verified default
         self.timeout = timeout
         self.lock = threading.RLock()
+        self._held = {}         # plan ID -> (depth, file descriptor) of its file lock
+        self._instance = None   # this controller's shared lock on the folder
 
-    # --- private storage -----------------------------------------------------
+    # --- locking ---------------------------------------------------------------
+    #
+    # One controller process at a time changes a record: every change holds
+    # the plan's file lock (root/.<plan ID>.lock) as well as this object's
+    # lock, so two web UI services that share this folder never interleave.
+
+    def _root(self):
+        self.root.mkdir(mode=0o700, parents=True, exist_ok=True)
+        os.chmod(self.root, 0o700)
+        return self.root
+
+    @contextlib.contextmanager
+    def _guard(self, plan_id):
+        if not PLAN_ID_RE.fullmatch(plan_id):
+            raise ValueError("Invalid plan ID.")
+        with self.lock:
+            depth, fd = self._held.get(plan_id, (0, None))
+            if depth == 0:
+                fd = os.open(self._root() / f".{plan_id}.lock", os.O_RDWR | os.O_CREAT | os.O_NOFOLLOW, 0o600)
+                try:
+                    fcntl.flock(fd, fcntl.LOCK_EX)
+                except BaseException:
+                    os.close(fd)
+                    raise
+            self._held[plan_id] = (depth + 1, fd)
+            try:
+                yield
+            finally:
+                depth, fd = self._held[plan_id]
+                if depth == 1:
+                    del self._held[plan_id]
+                    fcntl.flock(fd, fcntl.LOCK_UN)
+                    os.close(fd)
+                else:
+                    self._held[plan_id] = (depth - 1, fd)
+
+    def attach(self):
+        """Join the folder as one running controller (a shared lock held for
+        this object's life). Only a controller that is alone may clean up
+        links that a restart left half made: when another controller holds
+        its lock, those records may be its runs in progress, so nothing is
+        touched. Returns the plan IDs it retired."""
+
+        if self._instance is not None:
+            return []
+        handle = open(os.open(self._root() / ".controllers.lock", os.O_RDWR | os.O_CREAT | os.O_NOFOLLOW, 0o600),
+                      "rb", buffering=0)
+        try:
+            fcntl.flock(handle, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            alone = True
+        except BlockingIOError:
+            alone = False
+            fcntl.flock(handle, fcntl.LOCK_SH)
+        self._instance = handle
+        retired = []
+        try:
+            if alone:
+                retired = self.recover_orphans()
+        finally:
+            if alone:
+                fcntl.flock(handle, fcntl.LOCK_SH)  # from now on, others may join
+        return retired
+
+    def recover_orphans(self):
+        """Pending or half-made links whose run cannot deliver any more (this
+        controller restarted): their keys are deleted and they fail as
+        "interrupted", so the owner sees why and can make a new link. Call
+        only while holding the folder alone (attach)."""
+
+        retired = []
+        for folder in sorted(self._root().iterdir()):
+            if not folder.is_dir() or folder.is_symlink() or not PLAN_ID_RE.fullmatch(folder.name):
+                continue
+            with self._guard(folder.name):
+                record = self._load(folder.name)
+                if record is not None and record.get("state") in ("pending", "creating"):
+                    for name in ("key.pem", "public.pem"):
+                        (folder / name).unlink(missing_ok=True)
+                    self._fail(folder.name, record, "interrupted")
+                    retired.append(folder.name)
+        return retired
+
+    def detach(self):
+        if self._instance is not None:
+            self._instance.close()
+            self._instance = None
 
     def _dir(self, plan_id, create=False):
         if not PLAN_ID_RE.fullmatch(plan_id):
@@ -155,7 +245,7 @@ class ShareStore:
     def prepare(self, plan_id, owner, connection, target, panel=None):
         """The public key file for this plan's run (made once, reused)."""
 
-        with self.lock:
+        with self._guard(plan_id):
             existed = self._dir(plan_id).is_dir()
             folder = self._dir(plan_id, create=True)
             record = self._load(plan_id)
@@ -227,7 +317,7 @@ class ShareStore:
         has not expired by the clock. Returns the new public key path;
         raises ValueError with the reason otherwise."""
 
-        with self.lock:
+        with self._guard(plan_id):
             record = self.for_owner(plan_id, owner)
             if record is None:
                 raise ValueError("Only the user who installed the panel can make a new password link.")
@@ -236,7 +326,7 @@ class ShareStore:
                 raise ValueError("A password link is being made for this plan; reload the report in a moment.")
         if state == "ready" and (still_available is None or still_available(record)):
             raise ValueError("The current password link still works; use it until it expires.")
-        with self.lock:
+        with self._guard(plan_id):
             record = self.for_owner(plan_id, owner)
             if record is None or self.status(record, now_ms) != state:
                 raise ValueError("The password link changed meanwhile; reload the report.")
@@ -256,7 +346,7 @@ class ShareStore:
         """Create the share from the server's encrypted password. Returns the
         final state; never posts twice for one plan."""
 
-        with self.lock:
+        with self._guard(plan_id):
             record = self._load(plan_id)
             if record is None:
                 return None
@@ -290,7 +380,7 @@ class ShareStore:
             link = f"{self.service}/#v1.{answer['id']}.{material}"
             if not LINK_RE.fullmatch(link):
                 return self._fail(plan_id, record, "invalid")
-            with self.lock:
+            with self._guard(plan_id):
                 record.update(state="ready", link=link, revoke_token=answer["revokeToken"],
                               expires_at=answer["expiresAt"], reveal_limit=REVEAL_LIMIT, ttl=TTL)
                 self._replace(plan_id, record)
@@ -304,7 +394,7 @@ class ShareStore:
         pending key so a late envelope can never be opened. Final states are
         left alone. Returns the state, or None without a record."""
 
-        with self.lock:
+        with self._guard(plan_id):
             record = self._load(plan_id)
             if record is None:
                 return None
@@ -315,7 +405,7 @@ class ShareStore:
             return self._fail(plan_id, record, reason)
 
     def _fail(self, plan_id, record, reason):
-        with self.lock:
+        with self._guard(plan_id):
             record.update(state="failed", reason=reason)
             record.pop("link", None)
             self._replace(plan_id, record)

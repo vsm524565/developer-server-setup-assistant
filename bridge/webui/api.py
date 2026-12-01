@@ -150,7 +150,7 @@ class ApiHandler(BaseHTTPRequestHandler):
         if (method, path) == ("GET", "/api/jobs"):
             return {"jobs": [{"id": j.id, "kind": j.kind, "target": j.target, "user": j.user,
                               "plan_id": j.plan_id, "code": None if j.finished is None else j.code}
-                             for j in app.jobs.recent() if app.may_see(user, j.target, j.plan_id, j.user)]}
+                             for j in app.jobs.recent() if app.may_see_job(user, j)]}
         if (method, path) == ("GET", "/api/workspace"):
             return self.workspace(token, user)
         if (method, path) == ("POST", "/api/servers/scan"):
@@ -309,14 +309,17 @@ class ApiHandler(BaseHTTPRequestHandler):
         if action in ("report", "resume"):
             return {"job_id": self.app.start_remote(user, action, plan_id).id}
         if action == "share":
-            # The recorded owner's new password link (failed or expired).
-            return {"job_id": self.app.start_reshare(user, plan_id).id}
+            # The recorded owner's new password link through a chosen connection.
+            connection = body.get("connection", "")
+            if not isinstance(connection, str):
+                raise ApiError(HTTPStatus.BAD_REQUEST, "bad_request", "connection must be text.")
+            return {"job_id": self.app.start_reshare(user, plan_id, connection).id}
         raise ApiError(HTTPStatus.NOT_FOUND, "not_found", "No such API call.")
 
     def job_call(self, method, user, job_id, action, body):
         """A run its reader may see (as the Python pages' visible_job)."""
         job = self.app.jobs.get(job_id) if JOB_ID_RE.fullmatch(job_id) else None
-        if job is None or not self.app.may_see(user, job.target, job.plan_id, job.user):
+        if job is None or not self.app.may_see_job(user, job):
             raise KeyError("No such run.")
         if (method, action) == ("GET", None):
             return {"id": job.id, "kind": job.kind, "plan_id": job.plan_id, "target": job.target, "user": job.user}

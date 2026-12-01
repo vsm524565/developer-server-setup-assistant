@@ -356,7 +356,8 @@ export function createFrontend(config) {
         return redirect(res, `/plans/${id}`);
       }
       if (kind === "plans") {
-        const answer = await call("POST", `/api/plans/${id}/${action}`, { token, csrf, body: {} });
+        const body = action === "share" ? { connection: fields.get("connection") || "" } : {};
+        const answer = await call("POST", `/api/plans/${id}/${action}`, { token, csrf, body });
         return redirect(res, `/jobs/${encodeURIComponent(answer.job_id)}`);
       }
       if (!JOB_ID_RE.test(id)) throw new BridgeError(404, "not_found", "No such run.");
