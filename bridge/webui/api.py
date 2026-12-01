@@ -20,13 +20,17 @@ import os
 import socketserver
 import threading
 import time
+import urllib.parse
 from http import HTTPStatus
 from http.server import BaseHTTPRequestHandler
 from pathlib import Path
 
 from bridge.components import run
+from bridge.components.approval import CONFIRMATION, ApprovalError
 from bridge.webui import pending_cleanup_view as cleanup_view
-from bridge.webui.app import CATEGORY_LABELS, MAX_SELECTED, OPERATION_LABELS, TARGET_RE, managed_by
+from bridge.webui import plan_view
+from bridge.webui.app import (CATEGORY_LABELS, JOB_ID_RE, MAX_SELECTED, OPERATION_LABELS, PLAN_ID_RE, TARGET_RE,
+                              managed_by)
 from bridge.webui.auth import AuthError, Sessions
 from bridge.webui.version import VERSION
 
@@ -151,6 +155,10 @@ class ApiHandler(BaseHTTPRequestHandler):
                 return self.apps(user, parts[3])
             if (method, parts[4]) == ("POST", "plan"):
                 return self.plan(user, parts[3], body)
+        if len(parts) in (4, 5) and parts[1:3] == ["api", "plans"]:
+            return self.plan_call(method, user, parts[3], parts[4] if len(parts) == 5 else None, body)
+        if len(parts) in (4, 5) and parts[1:3] == ["api", "jobs"]:
+            return self.job_call(method, user, parts[3], parts[4] if len(parts) == 5 else None, body)
         raise ApiError(HTTPStatus.NOT_FOUND, "not_found", "No such API call.")
 
     def me(self, session):
@@ -243,6 +251,52 @@ class ApiHandler(BaseHTTPRequestHandler):
         plan_id = self.app.make_app_plan(user, target, list(dict.fromkeys(components)), operations[0],
                                          body.get("allow_draft") is True)
         return {"plan_id": plan_id}
+
+    def plan_call(self, method, user, plan_id, action, body):
+        """The plan page's state; approve, apply, report and resume. Each
+        refusal (ApprovalError, RunError) is a 400 with its message."""
+        if (method, action) == ("GET", None):
+            return plan_view.plan_state(self.app, user, plan_id)[0]
+        if method != "POST" or not PLAN_ID_RE.fullmatch(plan_id):
+            raise ApiError(HTTPStatus.NOT_FOUND, "not_found", "No such API call.")
+        if action == "approve":
+            names = body.get("names", {})
+            if not isinstance(names, dict) or not all(isinstance(v, str) for v in names.values()):
+                raise ApiError(HTTPStatus.BAD_REQUEST, "bad_request", "names must map names to text.")
+            # Decision 3a: the ticked review box is the confirmation; typed
+            # names stay for risky actions (as the Python pages).
+            typed = {**names, "_confirm": CONFIRMATION if body.get("reviewed") is True else ""}
+            self.app.approve(user, plan_id, typed)
+            return {}
+        if action == "apply":
+            return {"job_id": self.app.start_apply(user, plan_id).id}
+        if action in ("report", "resume"):
+            return {"job_id": self.app.start_remote(user, action, plan_id).id}
+        raise ApiError(HTTPStatus.NOT_FOUND, "not_found", "No such API call.")
+
+    def job_call(self, method, user, job_id, action, body):
+        """A run its reader may see (as the Python pages' visible_job)."""
+        job = self.app.jobs.get(job_id) if JOB_ID_RE.fullmatch(job_id) else None
+        if job is None or not self.app.may_see(user, job.target, job.plan_id, job.user):
+            raise KeyError("No such run.")
+        if (method, action) == ("GET", None):
+            return {"id": job.id, "kind": job.kind, "plan_id": job.plan_id, "target": job.target, "user": job.user}
+        if (method, action) == ("GET", "poll"):
+            query = urllib.parse.parse_qs(urllib.parse.urlsplit(self.path).query)
+            offset = (query.get("offset") or ["0"])[0]
+            if not offset.isdigit():
+                raise KeyError("No such run.")
+            return job.view(int(offset))
+        if (method, action) == ("POST", "input"):
+            # Only the user who started the run types into it (sudo, confirmations).
+            if job.user != user:
+                raise ApprovalError(f"Only {job.user}, who started this run, can type into it.")
+            line = body.get("line", "")
+            if not isinstance(line, str):
+                raise ApiError(HTTPStatus.BAD_REQUEST, "bad_request", "line must be text.")
+            job.send(line)
+            return {"sent": True}
+        raise ApiError(HTTPStatus.NOT_FOUND, "not_found", "No such API call.")
 
     def server_record(self, user, target):
         if not TARGET_RE.fullmatch(target):

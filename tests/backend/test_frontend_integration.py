@@ -236,6 +236,142 @@ class FrontendIntegrationTests(FrontendBase):
         self.assertIn("Unknown application.", body)
         self.assertIn('<a href="/servers/web1/apps">Back</a>', body)
 
+    PLAN_ID = "0123abcd-0000-4000-8000-00000000beef"
+
+    def stored_plan(self, runnable=("nginx", "git")):
+        return {"plan_id": self.PLAN_ID, "operation": "install", "package_manager": "apt", "created_at": "2026-12-01T10:00:00Z",
+                "all_or_nothing": True, "runnable": list(runnable),
+                "target": {"target_id": "web1", "host_key_sha256": "SHA256:<k>"},
+                "steps": [{"component": "nginx", "variant_id": "apt-os", "support": "supported", "action": "INSTALL",
+                           "reasons": ["Not installed.", "<b>escaped</b>"]},
+                          {"component": "git", "variant_id": "", "support": "supported", "action": "SKIP",
+                           "reasons": ["Already installed."]},
+                          {"component": "aapanel", "variant_id": "apt-vendor", "support": "draft", "action": "REVIEW",
+                           "reasons": ["Draft."]}]}
+
+    def plan_scenario(self, plan, check, approver=None, already=None, risky=()):
+        stack = __import__("contextlib").ExitStack()
+        stack.enter_context(mock.patch("bridge.components.run.load_plan", return_value=(b"{}", plan, Path("/x"))))
+        stack.enter_context(mock.patch.object(self.app, "check", return_value=(b"{}", plan, Path("/x"), [], check)))
+        stack.enter_context(mock.patch.object(self.app, "historical", return_value=False))
+        stack.enter_context(mock.patch("bridge.webui.app.approver", return_value=approver))
+        stack.enter_context(mock.patch("bridge.webui.app.already_run_summary", return_value=already))
+        stack.enter_context(mock.patch("bridge.components.risk.risky_steps", return_value=list(risky)))
+        return stack
+
+    def assert_plan_parity(self, cookie, label):
+        path = f"/plans/{self.PLAN_ID}"
+        node, node_body = self.request("GET", path, cookie=cookie)
+        python, python_body = self.direct(path, cookie)
+        self.assertEqual(node.getheader("X-DSSA-Served-By"), "frontend", label)
+        self.assertEqual((node.status, node_body), (python.status, python_body), label)
+        return node_body
+
+    def test_plan_page_parity_in_every_state(self):
+        from bridge.components.approval import default_state_dir
+        _, cookie = self.login()
+        passed = {"passed": True, "verification_only": False, "issues": []}
+        approvals = default_state_dir() / "approvals" / self.PLAN_ID
+        with self.plan_scenario(self.stored_plan(), {**passed, "verification_only": True}):
+            self.assertIn("Run verification", self.assert_plan_parity(cookie, "verify"))
+        with self.plan_scenario(self.stored_plan(), passed, risky=[("nginx", "install <nginx>", ["Careful & <slow>"])]):
+            body = self.assert_plan_parity(cookie, "approve")
+            self.assertIn('name="name_nginx"', body)
+            self.assertIn('name="reviewed"', body)
+        with self.plan_scenario(self.stored_plan(runnable=()), {"passed": False, "verification_only": False,
+                                "issues": ["Nothing in the plan is runnable.", "Host key <changed>."]}):
+            body = self.assert_plan_parity(cookie, "nothing runnable")
+            self.assertIn("Nothing in this plan can run", body)
+            self.assertNotIn("Nothing in the plan is runnable.", body)
+        with self.plan_scenario(self.stored_plan(), {"passed": False, "verification_only": False, "release_refused": True,
+                                                     "issues": ["This plan was made in testing mode."]}):
+            body = self.assert_plan_parity(cookie, "release refused")
+            self.assertNotIn("/apply", body)
+        approvals.mkdir(parents=True)
+        (approvals / "approval.json").write_text("{}")
+        with self.plan_scenario(self.stored_plan(), passed, approver="bob"):
+            self.assertIn("only bob can apply it", self.assert_plan_parity(cookie, "approved by another"))
+        with self.plan_scenario(self.stored_plan(), passed, approver="alice"):
+            body = self.assert_plan_parity(cookie, "apply")
+            self.assertIn("<button>Apply</button>", body)
+            self.assertNotIn("Resume rollback", body)
+        (approvals / "consumed").write_text("")
+        with self.plan_scenario(self.stored_plan(), passed, approver="alice"):
+            self.assertIn("Resume rollback", self.assert_plan_parity(cookie, "started"))
+        with self.plan_scenario(self.stored_plan(), passed, already={"status": "completed", "outcomes": "nginx: <installed>"}):
+            self.assertIn("Already run", self.assert_plan_parity(cookie, "already run"))
+        with self.plan_scenario(self.stored_plan(), passed), \
+                mock.patch.object(self.app, "historical", return_value=True), \
+                mock.patch.object(self.app, "plan_owners", {self.PLAN_ID: {"owner": "alice", "target": "web1", "connection": None}}), \
+                mock.patch.object(self.app, "connection_host", return_value=None):
+            response, body = self.request("GET", f"/plans/{self.PLAN_ID}", cookie=cookie)
+            self.assertEqual(response.getheader("X-DSSA-Served-By"), "pages", body[-600:])
+            self.assertIn("Saved run report", body)
+        response, _ = self.request("GET", "/plans/" + "f" * 36, cookie=cookie)
+        self.assertEqual(response.getheader("X-DSSA-Served-By"), "pages", "an invalid ID is the Python page's")
+
+    def test_approve_apply_report_through_the_frontend(self):
+        _, cookie = self.login()
+        _, page = self.request("GET", "/servers/web1/apps", cookie=cookie)
+        csrf = re.search(r'name="csrf" value="([^"]+)"', page).group(1)
+        base = f"/plans/{self.PLAN_ID}"
+        with mock.patch.object(self.app, "approve") as approve:
+            response, _ = self.request("POST", base + "/approve", {"csrf": csrf, "name_nginx": "nginx", "reviewed": "1"}, cookie)
+        self.assertEqual((response.status, response.getheader("Location")), (303, base))
+        approve.assert_called_once_with("alice", self.PLAN_ID, {"nginx": "nginx", "_confirm": "APPROVE"})
+        with mock.patch.object(self.app, "approve", side_effect=__import__(
+                "bridge.components.approval", fromlist=["ApprovalError"]).ApprovalError("nginx not confirmed; nothing was approved.")):
+            response, body = self.request("POST", base + "/approve", {"csrf": csrf, "name_nginx": "x"}, cookie)
+        self.assertEqual(response.status, 400)
+        self.assertIn("nginx not confirmed", body)
+        job = mock.Mock(id="00112233aabbccdd")
+        with mock.patch.object(self.app, "start_apply", return_value=job):
+            response, _ = self.request("POST", base + "/apply", {"csrf": csrf}, cookie)
+        self.assertEqual(response.getheader("Location"), "/jobs/00112233aabbccdd")
+        with mock.patch.object(self.app, "start_remote", return_value=job) as remote:
+            response, _ = self.request("POST", base + "/resume", {"csrf": csrf}, cookie)
+        remote.assert_called_once_with("alice", "resume", self.PLAN_ID)
+        self.assertEqual(response.getheader("Location"), "/jobs/00112233aabbccdd")
+        response, _ = self.request("POST", base + "/apply", {"csrf": "wrong"}, cookie)
+        self.assertEqual(response.status, 403)
+
+    def test_run_page_poll_and_input_parity(self):
+        _, cookie = self.login()
+        sent = []
+
+        class FakeJob:
+            id, kind, plan_id, target, user = "00112233aabbccdd", "apply", self.PLAN_ID, "web1", "alice"
+
+            def view(self, offset=0):
+                text = "[sudo] password: <x>\n"[offset:]
+                return {"id": self.id, "kind": self.kind, "plan_id": self.plan_id, "target": self.target,
+                        "user": self.user, "running": True, "exit_code": None, "offset": 22, "text": text,
+                        "summary": None}
+
+            def send(self, line):
+                sent.append(line)
+
+        self.app.jobs._jobs[FakeJob.id] = FakeJob()
+        for path in (f"/jobs/{FakeJob.id}", f"/jobs/{FakeJob.id}/poll?offset=0", f"/jobs/{FakeJob.id}/poll?offset=9",
+                     "/jobs/0000000000000000", "/jobs/0000000000000000/poll?offset=0", f"/jobs/{FakeJob.id}/poll?offset=x"):
+            node, node_body = self.request("GET", path, cookie=cookie)
+            python, python_body = self.direct(path, cookie)
+            self.assertEqual(node.getheader("X-DSSA-Served-By"), "frontend", path)
+            if "/poll" in path:
+                self.assertEqual((node.status, json.loads(node_body)), (python.status, json.loads(python_body)), path)
+            else:
+                self.assertEqual((node.status, node_body), (python.status, python_body), path)
+        _, page = self.request("GET", f"/jobs/{FakeJob.id}", cookie=cookie)
+        csrf = re.search(r'name="csrf" value="([^"]+)"', page).group(1)
+        response, body = self.request("POST", f"/jobs/{FakeJob.id}/input", {"csrf": csrf, "line": "s3cret"}, cookie)
+        self.assertEqual((response.status, json.loads(body)), (200, {"sent": True}))
+        self.assertEqual(sent, ["s3cret"])
+        FakeJob.user = "bob"
+        response, body = self.request("POST", f"/jobs/{FakeJob.id}/input", {"csrf": csrf, "line": "x"}, cookie)
+        self.assertEqual(response.status, 400)
+        self.assertIn("Only bob, who started this run, can type into it.", body)
+        self.assertNotIn("s3cret", self.config.audit.read_text() if self.config.audit.exists() else "")
+
     def test_package_version_matches_the_release_version(self):
         package = json.loads((ROOT / "frontend/package.json").read_text())
         self.assertEqual(package["version"], (ROOT / "VERSION").read_text().strip())

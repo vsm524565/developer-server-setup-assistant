@@ -11,6 +11,7 @@ import path from "node:path";
 import { bridgeClient, BridgeError } from "./bridge.mjs";
 import * as pages from "./pages.mjs";
 import * as workspace from "./workspace.mjs";
+import * as plans from "./plans.mjs";
 
 const COOKIE = "dssa_session";
 const MAX_FORM = 64 * 1024;
@@ -18,6 +19,22 @@ const STATIC_TYPES = { "style.css": "text/css; charset=utf-8", "app.js": "text/j
 const HOP_BY_HOP = new Set(["connection", "keep-alive", "proxy-authenticate", "proxy-authorization",
   "te", "trailer", "transfer-encoding", "upgrade", "host"]);
 const TARGET_RE = /^[a-z0-9][a-z0-9_-]{0,63}$/;
+const PLAN_ID_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/;
+const JOB_ID_RE = /^[0-9a-f]{16}$/;
+const PLAN_ACTIONS = new Set(["approve", "apply", "report", "resume"]);
+
+// Plan and run paths ported in step 5 (others under /plans and /jobs are forwarded).
+function runScreen(method, parts) {
+  if (parts[1] === "plans" && PLAN_ID_RE.test(parts[2] || "")) {
+    return (method === "GET" && parts.length === 3) ||
+      (method === "POST" && parts.length === 4 && PLAN_ACTIONS.has(parts[3]));
+  }
+  if (parts[1] === "jobs" && parts.length >= 3 && parts[2] !== "") {
+    return (method === "GET" && parts.length === 3) || (method === "GET" && parts.length === 4 && parts[3] === "poll") ||
+      (method === "POST" && parts.length === 4 && parts[3] === "input");
+  }
+  return false;
+}
 
 export function securityHeaders(secure) {
   const headers = {
@@ -182,7 +199,8 @@ export function createFrontend(config) {
 
     const serverScreen = parts.length === 4 && parts[1] === "servers" &&
       ((req.method === "GET" && parts[3] === "apps") || (req.method === "POST" && parts[3] === "plan"));
-    const native = route === "GET /" || route === "GET /account/password" || route === "POST /account/password" ||
+    const runPath = runScreen(req.method, parts);
+    const native = runPath || route === "GET /" || route === "GET /account/password" || route === "POST /account/password" ||
       route === "GET /servers" || route === "GET /jobs" || serverScreen ||
       (req.method === "GET" && parts.length === 3 && parts[1] === "servers" && parts[2] !== "add");
     if (!native) return forward(req, res);
@@ -209,6 +227,7 @@ export function createFrontend(config) {
       }
     }
     if (serverScreen) return applications(req, res, url, parts, token, me);
+    if (runPath) return runs(req, res, url, parts, token, me);
     try {
       if (route === "GET /") {
         const answer = await call("GET", "/api/workspace", { token });
@@ -265,6 +284,57 @@ export function createFrontend(config) {
           req.method === "GET" ? "/" : back));
       }
       throw error;
+    }
+  }
+
+  function sendJson(res, status, value) {
+    const data = Buffer.from(JSON.stringify(value));
+    res.writeHead(status, { "Content-Type": "application/json", "Content-Length": data.length,
+      "X-DSSA-Served-By": "frontend", ...securityHeaders(secure) });
+    res.end(data);
+  }
+
+  // Plan page, approve/apply/report/resume, the run page, its polling and
+  // terminal input (step 5). A historical plan's read-only page (saved
+  // report, Secret Share) is still the Python page's (step 7).
+  async function runs(req, res, url, parts, token, me) {
+    const [kind, id, action] = [parts[1], parts[2], parts[3]];
+    const fields = req.method === "POST" ? await form(req) : null;
+    const csrf = fields ? fields.get("csrf") || "" : undefined;
+    try {
+      if (kind === "plans" && req.method === "GET") {
+        const view = await call("GET", `/api/plans/${id}`, { token });
+        if (view.historical) return forward(req, res);
+        return send(res, 200, plans.planPage(me, version, view));
+      }
+      if (kind === "plans" && action === "approve") {
+        const names = {};
+        for (const [key, value] of fields) if (key.startsWith("name_")) names[key.slice(5)] = value;
+        await call("POST", `/api/plans/${id}/approve`, { token, csrf,
+          body: { names, reviewed: fields.get("reviewed") === "1" } });
+        return redirect(res, `/plans/${id}`);
+      }
+      if (kind === "plans") {
+        const answer = await call("POST", `/api/plans/${id}/${action}`, { token, csrf, body: {} });
+        return redirect(res, `/jobs/${encodeURIComponent(answer.job_id)}`);
+      }
+      if (!JOB_ID_RE.test(id)) throw new BridgeError(404, "not_found", "No such run.");
+      if (action === "poll") {
+        const offset = url.searchParams.get("offset") ?? "0";
+        return sendJson(res, 200, await call("GET", `/api/jobs/${id}/poll?offset=${encodeURIComponent(offset)}`, { token }));
+      }
+      if (action === "input") {
+        return sendJson(res, 200, await call("POST", `/api/jobs/${id}/input`, { token, csrf,
+          body: { line: fields.get("line") || "" } }));
+      }
+      return send(res, 200, plans.jobPage(me, version, await call("GET", `/api/jobs/${id}`, { token })));
+    } catch (error) {
+      if (!(error instanceof BridgeError) || error.status >= 500) throw error;
+      if (error.code === "csrf") return send(res, 403, plans.refusedPage(me, version));
+      if (action === "poll") return sendJson(res, 404, { error: "No such run." });
+      // As the Python pages: a refused change is 400; a missing page 404/400.
+      const status = req.method === "POST" ? 400 : error.status;
+      return send(res, status, workspace.notDonePage(me, version, error.message, error.issues || [], "/"));
     }
   }
 

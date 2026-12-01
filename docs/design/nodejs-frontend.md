@@ -102,7 +102,9 @@ Python web UI, so there is one URL throughout.
    Python HTML pages and keep `bridge/webui` as the API only (also ends the
    2,480-line `app.py` problem).
 
-Status (2026-12-01): steps 1-4 done. Ported screens keep the Python pages'
+Status (2026-12-01): steps 1-5 done (step 5: plan page, approve, apply,
+Report/Resume, run page, polling and terminal input; the plan page's rules
+are decided once in `bridge/webui/plan_view.py` for both renderers). Ported screens keep the Python pages'
 markup byte for byte (tests/backend/test_frontend_integration.py compares
 both sides), so `style.css` and `app.js` need no change until step 8.
 State-dependent wording (flashes, cleanup states) comes from the bridge as

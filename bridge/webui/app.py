@@ -46,6 +46,7 @@ from bridge.webui.version import VERSION
 from bridge.webui import enrol as enrolment
 from bridge.webui.auth import AuthError, Sessions, Users
 from bridge.webui import pending_cleanup_view as cleanup_view
+from bridge.webui import plan_view
 from bridge.webui import secret_share
 from bridge.webui.jobs import Job, Jobs, JobStartError
 
@@ -1631,17 +1632,10 @@ def plan_summary(plan, release=False):
 def already_run(plan_id):
     """The saved result of a plan that ran, or "" (read from this machine)."""
 
-    saved = run.runs_dir() / plan_id / "summary.json"
-    if not saved.is_file():
-        return ""
-    try:
-        summary = json.loads(saved.read_text())
-        outcomes = ", ".join(f'{r.get("component")}: {r.get("outcome")}' for r in summary.get("results", []))
-    except (OSError, ValueError):
-        summary, outcomes = {}, ""
-    return (f'<p>Already run: status <b>{esc(summary.get("status", "?"))}</b>'
-            f'{" (" + esc(outcomes) + ")" if outcomes else ""}. A plan runs only once; '
-            f'make a new plan to run again.</p>')
+    return plan_view.render_already_run(already_run_summary(plan_id))
+
+
+already_run_summary = plan_view.already_run_summary
 
 
 SAVED_STATUSES = {"completed", "partial", "needs_review", "refused"}
@@ -2147,66 +2141,11 @@ class Handler(BaseHTTPRequestHandler):
         self.send_html(page(target, body, session))
 
     def plan_page(self, session, plan_id):
-        if not PLAN_ID_RE.fullmatch(plan_id):
-            raise ValueError("Invalid plan ID.")
-        # Authorize from the stored plan and its recorded owner first: the
-        # preflight below reads the target's current connection, which a
-        # historical temporary plan no longer has (Codex review of 839a377).
-        _, stored, _ = run.load_plan(plan_id)
-        if not self.app.may_see(session["user"], stored["target"]["target_id"], plan_id=plan_id):
-            raise KeyError("No such plan.")
-        if self.app.historical(plan_id, stored["target"]["target_id"]):
-            return self.historical_plan_page(session, plan_id, stored)
-        _, plan, _, _, check = self.app.check(plan_id)
-        approvals = default_state_dir() / "approvals" / plan_id
-        approved = (approvals / "approval.json").exists()
-        used = (approvals / "consumed").exists()
-        by = approver(plan_id) if approved else None
-        target = plan["target"]["target_id"]
-        runnable = plan.get("runnable", [])
-        body = plan_summary(plan, not self.app.config.testing)
-        # A plan runs once; after that only its result (Report) makes sense
-        # (lab finding, combined test step 12).
-        already = already_run(plan_id)
-        if already:
-            body += already
-            body += (f'<form method="post" action="/plans/{plan_id}/report" class="inline">{csrf(session)}'
-                     f'<button>Report</button></form>')
-            return self.send_html(page("Plan", body, session))
-        issues = list(check["issues"])
-        if not runnable:
-            body += (f'<p class="notice" role="status">Nothing in this plan can run on <b>{esc(target)}</b>: '
-                     f'the planner held or blocked every step. Its reasons are in the table above.</p>')
-            # The notice says it already (lab finding, pass 1 step 10).
-            issues = [i for i in issues if i != "Nothing in the plan is runnable."]
-        if issues:
-            body += "<ul class='error'>" + "".join(f"<li>{esc(i)}</li>" for i in issues) + "</ul>"
-        if check.get("release_refused"):
-            return self.send_html(page("Plan", body, session))  # no approve, apply or run controls
-        if check["verification_only"] and check["passed"]:
-            body += (f'<form method="post" action="/plans/{plan_id}/apply">{csrf(session)}'
-                     f'<p>Verification only: no approval needed.</p><button>Run verification</button></form>')
-        elif check["passed"] and not approved:
-            body += (f'<form method="post" action="/plans/{plan_id}/approve">{csrf(session)}'
-                     f'<p>Approving runs exactly: <b>{esc(", ".join(plan["runnable"]))}</b> (single use, '
-                     f'30 minutes from planning). Only you can apply it.</p>{confirm_fields(plan)}'
-                     f'{REVIEWED_BOX}<button>Approve plan</button></form>')
-        elif approved and not used and by not in (None, session["user"]):
-            body += (f'<p class="notice">Approved by <b>{esc(by)}</b>; only {esc(by)} can apply it.</p>')
-        elif approved and not used:
-            body += (f'<form method="post" action="/plans/{plan_id}/apply">{csrf(session)}'
-                     f'<p>Approved by {esc(by or "you")}. Apply is a separate step: it logs in first; '
-                     f'sudo will ask on the server, in the run page.</p>'
-                     f'<button>Apply</button></form>')
-        # Report and Resume rollback only once the plan has been applied
-        # (lab finding, pass 1 step 10): before that there is nothing to read.
-        started = used or (run.runs_dir() / plan_id).exists() or any(
-            j.plan_id == plan_id for j in self.app.jobs.recent(1000))
-        if started:
-            for kind in ("report", "resume"):
-                body += (f'<form method="post" action="/plans/{plan_id}/{kind}" class="inline">{csrf(session)}'
-                         f'<button>{"Report" if kind == "report" else "Resume rollback"}</button></form>')
-        body += f'<p><a href="/servers/{esc(target)}/apps">&larr; Applications on {esc(target)}</a></p>'
+        # Decided once in plan_view (shared with the JSON API).
+        view, plan = plan_view.plan_state(self.app, session["user"], plan_id)
+        if view["historical"]:
+            return self.historical_plan_page(session, plan_id, plan)
+        body = plan_summary(plan, not self.app.config.testing) + plan_view.render_controls(view, csrf(session))
         self.send_html(page("Plan", body, session))
 
     def historical_plan_page(self, session, plan_id, plan):

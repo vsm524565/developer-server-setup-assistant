@@ -16,6 +16,15 @@ writeFileSync(path.join(dir, "app.js"), "// js");
 const state = { sessions: new Map(), mustChange: false, password: "correct horse battery", calls: [],
   servers: [{ target_id: "web1", host: "<b>192.0.2.1</b>" }], testing: false,
   workspace: { flash: null, temporary: [], pending: [] }, apps: null };
+const PLAN = "0123abcd-0000-4000-8000-00000000beef";
+const PLAN_VIEW = {
+  historical: false, plan_id: PLAN, target_id: "web1", package_manager: "apt", operation: "install",
+  all_or_nothing: false, host_key: "SHA256:k", created_at: "t",
+  steps: [{ component: "nginx", action: "INSTALL", variant: "apt-os", reasons: ["<r>"] }],
+  runnable: ["nginx"], changes: ["nginx"], skipped: [], held: [], already_run: null, issues: [],
+  nothing_runnable: false, release_refused: false, control: "approve", approved_by: null,
+  confirm: [{ name: "nginx", what: "install <nginx>", warnings: ["<careful>"] }], started: false,
+};
 const APPS = {
   target_id: "web1", host: "192.0.2.1", lab: false, temporary: null, testing: false,
   record_known: true, unavailable: null, recorded: { git: "adopted" }, managed: {},
@@ -29,6 +38,7 @@ const APPS = {
   ],
 };
 state.apps = APPS;
+state.plan = PLAN_VIEW;
 function me(token) {
   const s = state.sessions.get(token);
   return { user: "alice", must_change: s.mustChange, csrf: s.csrf, version: "0.5.0",
@@ -71,6 +81,14 @@ const bridge = http.createServer((req, res) => {
       if (value.components.includes("bad")) return json(400, { error: "refused", message: "Plan refused.", issues: ["<i>issue</i>"] });
       return json(200, { plan_id: "p-1" });
     }
+    if (req.url === `/api/plans/${PLAN}`) return json(200, state.plan);
+    if (req.url === `/api/plans/${PLAN}/approve`) { state.approved = value; return json(200, {}); }
+    if (req.url === `/api/plans/${PLAN}/apply`) return json(400, { error: "refused", message: "Apply refused: <expired>.", issues: [] });
+    if (req.url === `/api/plans/${PLAN}/report`) return json(200, { job_id: "00112233aabbccdd" });
+    if (req.url === "/api/jobs/00112233aabbccdd") return json(200, { id: "00112233aabbccdd", kind: "apply", plan_id: PLAN, target: "web1", user: "alice" });
+    if (req.url.startsWith("/api/jobs/00112233aabbccdd/poll")) return json(200, { offset: 3, text: "<a>", running: true, exit_code: null, seen: req.url });
+    if (req.url === "/api/jobs/00112233aabbccdd/input") return json(200, { sent: true, line: value.line });
+    if (req.url.startsWith("/api/jobs/")) return json(404, { error: "not_found", message: "No such run." });
     if (req.url === "/api/servers/web1") return json(200, { target_id: "web1", components: [{ id: "git", how: "adopted", recorded_at: "2026-12-01", packages: [{ package: "git", version: "2.43" }] }] });
     if (req.url.startsWith("/api/servers/")) return json(404, { error: "not_found", message: "No saved server named nosuch." });
     return json(404, { error: "not_found" });
@@ -344,6 +362,7 @@ test("applications: selection, filters and installed state from the bridge", asy
   const down = await (await get("/servers/web1/apps", cookie)).text();
   assert.ok(down.includes("Installed state unavailable: Could not log in. Every action"));
   state.apps = APPS;
+state.plan = PLAN_VIEW;
   assert.equal((await get("/servers/Bad%20Name/apps", cookie)).status, 400);
 });
 
@@ -360,4 +379,45 @@ test("plan creation posts to the bridge and redirects to the plan", async () => 
   assert.ok(page.includes("<li>&lt;i&gt;issue&lt;/i&gt;</li>") && page.includes('href="/servers/web1/apps"'));
   r = await post("/servers/web1/plan", { csrf: "wrong", component: "git", operation: "install" }, cookie);
   assert.equal(r.status, 403);
+});
+
+test("plan page: the bridge decides, the frontend renders escaped controls", async () => {
+  const { cookie, csrf } = await loginWithCsrf();
+  const r = await get(`/plans/${PLAN}`, cookie);
+  assert.equal(r.headers.get("x-dssa-served-by"), "frontend");
+  const page = await r.text();
+  assert.ok(page.includes('<p class="warn">&lt;careful&gt;</p><label>Type <b>nginx</b> to install &lt;nginx&gt;: <input name="name_nginx"'));
+  assert.ok(page.includes('name="reviewed" value="1" required'));
+  assert.ok(page.includes("<li>&lt;r&gt;</li>"));
+  let p = await post(`/plans/${PLAN}/approve`, { csrf, name_nginx: "nginx", reviewed: "1", other: "x" }, cookie);
+  assert.equal(p.headers.get("location"), `/plans/${PLAN}`);
+  assert.deepEqual(state.approved, { names: { nginx: "nginx" }, reviewed: true });
+  p = await post(`/plans/${PLAN}/apply`, { csrf }, cookie);
+  assert.equal(p.status, 400);
+  assert.ok((await p.text()).includes("Apply refused: &lt;expired&gt;."));
+  p = await post(`/plans/${PLAN}/report`, { csrf }, cookie);
+  assert.equal(p.headers.get("location"), "/jobs/00112233aabbccdd");
+  state.plan = { historical: true };
+  const historical = await get(`/plans/${PLAN}`, cookie);
+  assert.equal(historical.headers.get("x-dssa-served-by"), "pages", "read-only historical page is forwarded");
+  state.plan = PLAN_VIEW;
+  assert.equal((await get("/plans/not-a-plan", cookie)).headers.get("x-dssa-served-by"), "pages");
+});
+
+test("run page, polling and terminal input", async () => {
+  const { cookie, csrf } = await loginWithCsrf();
+  const page = await (await get("/jobs/00112233aabbccdd", cookie)).text();
+  assert.ok(page.includes('<pre id="terminal" data-job="00112233aabbccdd"></pre>'));
+  const poll = await get("/jobs/00112233aabbccdd/poll?offset=7", cookie);
+  assert.equal(poll.headers.get("content-type"), "application/json");
+  const view = await poll.json();
+  assert.equal(view.text, "<a>");
+  assert.equal(view.seen, "/api/jobs/00112233aabbccdd/poll?offset=7");
+  const missing = await get("/jobs/ffffffffffffffff/poll?offset=0", cookie);
+  assert.equal(missing.status, 404);
+  assert.deepEqual(await missing.json(), { error: "No such run." });
+  assert.equal((await get("/jobs/ffffffffffffffff", cookie)).status, 404);
+  const input = await post("/jobs/00112233aabbccdd/input", { csrf, line: "pw" }, cookie);
+  assert.deepEqual(await input.json(), { sent: true, line: "pw" });
+  assert.equal((await get("/jobs/00112233aabbccdd/poll?offset=0")).headers.get("location"), "/login");
 });

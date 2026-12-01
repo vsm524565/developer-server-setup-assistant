@@ -227,7 +227,7 @@ class TestingPlanTests(ReleaseBase):
         self.patched(self.stored_plan())
         with mock.patch.object(self.app, "may_see", return_value=True), \
                 mock.patch.object(self.app, "historical", return_value=False), \
-                mock.patch("bridge.webui.app.already_run", return_value=""):
+                mock.patch("bridge.webui.app.already_run_summary", return_value=None):
             cookie = self.login()
             _, body = self.request("GET", f"/plans/{self.PLAN_ID}", cookie=cookie)
         self.assertIn("cannot run in this release", body)

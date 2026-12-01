@@ -224,6 +224,55 @@ class ApiTests(ApiBase):
                                       {"components": ["git"], "operations": ["install"]}, token=token, csrf=csrf)
         self.assertEqual((status, value["issues"]), (400, ["first issue"]))
 
+    PLAN_ID = "0123abcd-0000-4000-8000-00000000beef"
+
+    def test_plan_calls_and_refusals(self):
+        token, csrf = self.login()
+        self.assertEqual(self.call("GET", "/api/plans/not-a-plan", token=token)[0], 400)
+        with mock.patch("bridge.webui.plan_view.plan_state", return_value=({"historical": True}, {})):
+            self.assertEqual(self.call("GET", f"/api/plans/{self.PLAN_ID}", token=token), (200, {"historical": True}))
+        base = f"/api/plans/{self.PLAN_ID}"
+        with mock.patch.object(self.app, "approve") as approve:
+            self.assertEqual(self.call("POST", base + "/approve", {"names": {"nginx": "nginx"}, "reviewed": "1"},
+                                       token=token, csrf=csrf)[0], 200)
+            approve.assert_called_with("alice", self.PLAN_ID, {"nginx": "nginx", "_confirm": ""})  # only true confirms
+            self.call("POST", base + "/approve", {"names": {}, "reviewed": True}, token=token, csrf=csrf)
+            approve.assert_called_with("alice", self.PLAN_ID, {"_confirm": "APPROVE"})
+            status, _ = self.call("POST", base + "/approve", {"names": {"nginx": 1}}, token=token, csrf=csrf)
+            self.assertEqual(status, 400)
+        from bridge.components.approval import ApprovalError
+        with mock.patch.object(self.app, "start_apply", side_effect=ApprovalError("Apply refused: expired.")):
+            status, value = self.call("POST", base + "/apply", {}, token=token, csrf=csrf)
+        self.assertEqual((status, value["message"]), (400, "Apply refused: expired."))
+        self.assertEqual(self.call("POST", base + "/apply", {}, token=token)[0], 403, "CSRF")
+        self.assertEqual(self.call("POST", base + "/delete", {}, token=token, csrf=csrf)[0], 404)
+
+    def test_job_calls(self):
+        token, csrf = self.login()
+        job = mock.Mock(id="00112233aabbccdd", kind="apply", plan_id=self.PLAN_ID, target="ubuntu24", user="alice")
+        job.view.return_value = {"offset": 3, "text": "abc", "running": False, "exit_code": 0}
+        self.app.jobs._jobs[job.id] = job
+        base = f"/api/jobs/{job.id}"
+        self.assertEqual(self.call("GET", base, token=token)[1]["kind"], "apply")
+        self.assertEqual(self.call("GET", base + "/poll?offset=2", token=token)[1]["text"], "abc")
+        job.view.assert_called_with(2)
+        self.assertEqual(self.call("GET", base + "/poll?offset=-1", token=token)[0], 404)
+        self.assertEqual(self.call("GET", "/api/jobs/0000000000000000", token=token)[0], 404)
+        self.assertEqual(self.call("POST", base + "/input", {"line": "pw"}, token=token, csrf=csrf), (200, {"sent": True}))
+        job.send.assert_called_once_with("pw")
+        self.assertEqual(self.call("POST", base + "/input", {"line": 5}, token=token, csrf=csrf)[0], 400)
+        job.user = "bob"
+        status, value = self.call("POST", base + "/input", {"line": "pw"}, token=token, csrf=csrf)
+        self.assertEqual((status, value["message"]), (400, "Only bob, who started this run, can type into it."))
+        with mock.patch.object(self.app, "may_see", return_value=False):
+            self.assertEqual(self.call("GET", base, token=token)[0], 404, "another user's run is not found")
+
+    def test_forced_change_blocks_plans_and_jobs(self):
+        self.app.users.add("alice", PASSWORD, must_change=True)
+        token, _ = self.login()
+        for path in (f"/api/plans/{self.PLAN_ID}", "/api/jobs/00112233aabbccdd/poll?offset=0", "/api/workspace"):
+            self.assertEqual(self.call("GET", path, token=token)[1]["error"], "password_change_required", path)
+
 
 class TestingModeApiTests(ApiBase):
     TESTING = True

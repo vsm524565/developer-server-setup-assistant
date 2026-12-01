@@ -22,7 +22,11 @@ Bash backend → servers over SSH.** Design: `docs/design/nodejs-frontend.md`.
   pages with the same session; nothing extra is exposed. Every answer's
   `X-DSSA-Served-By` header says which side served it (`frontend` or
   `pages`). Ported: login/logout, password, Workspace, Saved servers, a
-  server's record, Applications and plan creation, Runs.
+  server's record, Applications and plan creation, the plan page with
+  approve/apply/Report/Resume, Runs, the run page with polling and terminal
+  input. Still Python: Add server/scan/enrol, End access and cleanup retry,
+  the read-only page of a plan from an ended connection (saved report,
+  Secret Share), Batch.
 
 ## Install
 
