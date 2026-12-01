@@ -10,6 +10,7 @@ import { fileURLToPath } from "node:url";
 import path from "node:path";
 import { bridgeClient, BridgeError } from "./bridge.mjs";
 import * as pages from "./pages.mjs";
+import * as workspace from "./workspace.mjs";
 
 const COOKIE = "dssa_session";
 const MAX_FORM = 64 * 1024;
@@ -179,8 +180,10 @@ export function createFrontend(config) {
       return redirect(res, "/login", { "Set-Cookie": cookie("", true) });
     }
 
-    const native = route === "GET /account/password" || route === "POST /account/password" ||
-      route === "GET /servers" || route === "GET /jobs" ||
+    const serverScreen = parts.length === 4 && parts[1] === "servers" &&
+      ((req.method === "GET" && parts[3] === "apps") || (req.method === "POST" && parts[3] === "plan"));
+    const native = route === "GET /" || route === "GET /account/password" || route === "POST /account/password" ||
+      route === "GET /servers" || route === "GET /jobs" || serverScreen ||
       (req.method === "GET" && parts.length === 3 && parts[1] === "servers" && parts[2] !== "add");
     if (!native) return forward(req, res);
 
@@ -205,7 +208,12 @@ export function createFrontend(config) {
         throw error;
       }
     }
+    if (serverScreen) return applications(req, res, url, parts, token, me);
     try {
+      if (route === "GET /") {
+        const answer = await call("GET", "/api/workspace", { token });
+        return send(res, 200, workspace.workspacePage(me, version, answer));
+      }
       if (route === "GET /servers") {
         const answer = await call("GET", "/api/servers", { token });
         return send(res, 200, pages.serversPage(me, version, answer.servers, me.mode === "testing"));
@@ -221,6 +229,40 @@ export function createFrontend(config) {
     } catch (error) {
       if (error instanceof BridgeError && error.status < 500) {
         return send(res, error.status, pages.errorPage(me, version, "Not done", error.message, "/servers"));
+      }
+      throw error;
+    }
+  }
+
+  // Applications (GET) and plan creation (POST) for one server (step 4).
+  async function applications(req, res, url, parts, token, me) {
+    let target;
+    try {
+      target = decodeURIComponent(parts[2]);
+    } catch {
+      target = "";
+    }
+    const back = TARGET_RE.test(target) ? `/servers/${target}/apps` : "/";
+    if (!TARGET_RE.test(target)) return send(res, 400, workspace.notDonePage(me, version, "Invalid server.", [], "/"));
+    try {
+      if (req.method === "GET") {
+        const view = await call("GET", `/api/servers/${target}/apps`, { token });
+        return send(res, 200, workspace.appsPage(me, version, view, url.searchParams));
+      }
+      const fields = await form(req);
+      const answer = await call("POST", `/api/servers/${target}/plan`, { token, csrf: fields.get("csrf") || "",
+        body: { components: fields.getAll("component"), operations: fields.getAll("operation"),
+          allow_draft: fields.get("allow_draft") === "1" } });
+      return redirect(res, `/plans/${encodeURIComponent(answer.plan_id)}`);
+    } catch (error) {
+      if (error instanceof BridgeError && error.code === "csrf") {
+        return send(res, 403, pages.errorPage(me, version, "Refused", "The form expired; reload the page."));
+      }
+      if (error instanceof BridgeError && error.status < 500) {
+        // As the Python pages: a refused plan is 400 with Back to the catalog.
+        const status = req.method === "GET" ? error.status : 400;
+        return send(res, status, workspace.notDonePage(me, version, error.message, error.issues || [],
+          req.method === "GET" ? "/" : back));
       }
       throw error;
     }

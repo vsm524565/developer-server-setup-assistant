@@ -19,7 +19,10 @@ Bash backend → servers over SSH.** Design: `docs/design/nodejs-frontend.md`.
 - Release mode is the default (no lab or draft UI). `--testing` on the bridge
   is for lab use only.
 - Screens not yet ported are forwarded by the frontend to the bridge's
-  pages with the same session; nothing extra is exposed.
+  pages with the same session; nothing extra is exposed. Every answer's
+  `X-DSSA-Served-By` header says which side served it (`frontend` or
+  `pages`). Ported: login/logout, password, Workspace, Saved servers, a
+  server's record, Applications and plan creation, Runs.
 
 ## Install
 

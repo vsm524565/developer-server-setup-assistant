@@ -44,8 +44,9 @@ def node_binary():
 NODE = node_binary()
 
 
-@unittest.skipUnless(NODE, "Node.js 22 is not installed")
-class FrontendIntegrationTests(unittest.TestCase):
+class FrontendBase(unittest.TestCase):
+    """The Python pages and API, and the Node.js frontend in front of them."""
+    TESTING = False
 
     def setUp(self):
         self.tmp = tempfile.TemporaryDirectory()
@@ -54,7 +55,7 @@ class FrontendIntegrationTests(unittest.TestCase):
         patcher = mock.patch.dict(os.environ, {"XDG_STATE_HOME": str(base / "state")})
         patcher.start()
         self.addCleanup(patcher.stop)
-        self.config = Config(base / "webui")
+        self.config = Config(base / "webui", testing=self.TESTING)
         self.app = App(self.config)
         self.app.users.add("alice", PASSWORD)
         self.config.inventory.write_text("{}")
@@ -120,6 +121,20 @@ class FrontendIntegrationTests(unittest.TestCase):
         self.assertEqual(response.status, 303)
         return response, response.getheader("Set-Cookie").split(";")[0]
 
+    def direct(self, path, cookie):
+        """The same page straight from the Python pages, bypassing Node."""
+        conn = http.client.HTTPConnection("127.0.0.1", self.pages.server_address[1], timeout=15)
+        conn.request("GET", path, headers={"Cookie": cookie})
+        response = conn.getresponse()
+        body = response.read().decode()
+        conn.close()
+        return response, body
+
+
+
+@unittest.skipUnless(NODE, "Node.js 22 is not installed")
+class FrontendIntegrationTests(FrontendBase):
+
     def test_login_ported_pages_and_forwarded_pages_share_one_session(self):
         response, cookie = self.login()
         self.assertIn("Secure", response.getheader("Set-Cookie"))
@@ -149,7 +164,7 @@ class FrontendIntegrationTests(unittest.TestCase):
                                    {"csrf": csrf, "current": PASSWORD, "new": NEW, "again": NEW}, cookie)
         self.assertEqual(response.status, 303)
         fresh = response.getheader("Set-Cookie").split(";")[0]
-        self.assertEqual(self.request("GET", "/", cookie=fresh)[0].status, 200, "workspace via the Python page")
+        self.assertEqual(self.request("GET", "/", cookie=fresh)[0].status, 200, "workspace")
         self.assertEqual(self.request("GET", "/servers", cookie=cookie)[0].getheader("Location"), "/login")
         audit = [json.loads(line)["action"] for line in self.config.audit.read_text().splitlines()]
         self.assertIn("password_changed", audit)
@@ -163,10 +178,84 @@ class FrontendIntegrationTests(unittest.TestCase):
         self.assertEqual(response.getheader("Location"), "/login")
         self.assertEqual(self.app.sessions.active_users(), set())
 
+    def test_ported_screens_match_the_python_pages_byte_for_byte(self):
+        from bridge.webui import pending_cleanup_view as view
+        _, cookie = self.login()
+        token = cookie.split("=", 1)[1]
+        for path in ("/", "/servers/web1/apps", "/servers/web1/apps?sel=git&sel=nginx&app=git",
+                     "/servers/web1/apps?q=nginx&category=webserver&sel=git",
+                     "/servers/web1/apps?q=zzzz", "/servers/web1/apps?category=nosuch&app=nosuch"):
+            node, node_body = self.request("GET", path, cookie=cookie)
+            python, python_body = self.direct(path, cookie)
+            self.assertEqual(node.getheader("X-DSSA-Served-By"), "frontend", path)
+            self.assertEqual((node.status, node_body), (python.status, python_body), path)
+        # The flash is shown once: the same flash, once through each side.
+        bodies = []
+        for fetch in (lambda: self.request("GET", "/", cookie=cookie), lambda: self.direct("/", cookie)):
+            self.app.sessions.set_flash(token, view.flash("retry", "pending_present", "web1", 1_800_000_000))
+            bodies.append(fetch()[1])
+        self.assertIn('id="flash"', bodies[0])
+        self.assertEqual(bodies[0], bodies[1])
+
+    def test_parity_with_temporary_servers_pending_cleanups_and_records(self):
+        _, cookie = self.login()
+        temps = [{"target_id": "tmp1", "host": "192.0.2.9", "tag": "t<1>", "expires": 1_800_000_000}]
+        pending = [dict(target_id=f"old{i}", host="192.0.2.8", tag=f"g{i}", state=state, expires=expires)
+                   for i, (state, expires) in enumerate([("removing", 1_800_000_000), ("pending", 1_000),
+                                                         ("retiring", 1_800_000_000), ("expired_retiring", 1_000),
+                                                         ("needs_repair", None), ("needs_repair", 1_000)])]
+        record = {"schema_version": "1.0", "components": {"git": {"how": "adopted"}, "nginx": {"how": "installed"}}}
+        with mock.patch.object(self.app, "temporary_of", return_value=temps), \
+                mock.patch.object(self.app, "pending_cleanup_of", return_value=pending), \
+                mock.patch("bridge.components.run.read_record", return_value=record):
+            self.app.records.clear()
+            for path in ("/", "/servers/web1/apps?sel=git&sel=nginx", "/servers/web1/apps?sel=git&sel=curl&app=nginx"):
+                node, node_body = self.request("GET", path, cookie=cookie)
+                python, python_body = self.direct(path, cookie)
+                self.assertEqual((node.status, node_body), (python.status, python_body), path)
+            self.assertIn("Needs host repair", node_body if path == "/" else self.request("GET", "/", cookie=cookie)[1])
+        with mock.patch("bridge.components.run.read_record", side_effect=__import__(
+                "bridge.components.run", fromlist=["RunError"]).RunError("Could not log in to web1.")):
+            self.app.records.clear()
+            node_body = self.request("GET", "/servers/web1/apps", cookie=cookie)[1]
+            self.assertEqual(node_body, self.direct("/servers/web1/apps", cookie)[1])
+            self.assertIn("Installed state unavailable: Could not log in to web1. Every", node_body)
+
+    def test_plan_creation_through_the_frontend(self):
+        _, cookie = self.login()
+        _, page = self.request("GET", "/servers/web1/apps", cookie=cookie)
+        csrf = re.search(r'name="csrf" value="([^"]+)"', page).group(1)
+        with mock.patch.object(self.app, "make_app_plan", return_value="abc123") as make:
+            response, _ = self.request("POST", "/servers/web1/plan",
+                                       {"csrf": csrf, "component": "git", "operation": "install"}, cookie)
+        self.assertEqual((response.status, response.getheader("Location")), (303, "/plans/abc123"))
+        make.assert_called_once_with("alice", "web1", ["git"], "install", False)
+        response, body = self.request("POST", "/servers/web1/plan",
+                                      {"csrf": csrf, "component": "nosuchapp", "operation": "install"}, cookie)
+        self.assertEqual(response.status, 400)
+        self.assertIn("Unknown application.", body)
+        self.assertIn('<a href="/servers/web1/apps">Back</a>', body)
+
     def test_package_version_matches_the_release_version(self):
         package = json.loads((ROOT / "frontend/package.json").read_text())
         self.assertEqual(package["version"], (ROOT / "VERSION").read_text().strip())
         self.assertNotIn("dependencies", package, "no npm dependencies")
+
+
+@unittest.skipUnless(NODE, "Node.js 22 is not installed")
+class TestingModeParityTests(FrontendBase):
+    """Testing mode: lab servers and draft components, on both sides."""
+    TESTING = True
+
+    def test_drafts_and_lab_parity(self):
+        _, cookie = self.login()
+        drafts = [a["id"] for a in self.app.catalog() if a["draft"]]
+        self.assertTrue(drafts, "testing mode lists draft components")
+        for path in (f"/servers/web1/apps?sel={drafts[0]}&app={drafts[0]}", "/servers/web1/apps?sel=git"):
+            node_body = self.request("GET", path, cookie=cookie)[1]
+            self.assertEqual(node_body, self.direct(path, cookie)[1], path)
+        self.assertIn('name="allow_draft"', node_body)
+        self.assertIn(" · lab", node_body)
 
 
 if __name__ == "__main__":

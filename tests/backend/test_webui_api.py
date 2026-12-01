@@ -174,6 +174,56 @@ class ApiTests(ApiBase):
         self.assertEqual(response.status, 200)
         self.assertIn("ubuntu24", response.read().decode())
 
+    def test_workspace_flash_is_shown_once_as_plain_text(self):
+        token, _ = self.login()
+        from bridge.webui import pending_cleanup_view as view
+        self.app.sessions.set_flash(token, view.flash("end", "stale", "<web1>"))
+        status, value = self.call("GET", "/api/workspace", token=token)
+        self.assertEqual(status, 200)
+        self.assertEqual(value["flash"]["text"], "That access to <web1> has already ended, so nothing was removed.")
+        self.assertEqual((value["temporary"], value["pending"]), ([], []))
+        self.assertIsNone(self.call("GET", "/api/workspace", token=token)[1]["flash"])
+
+    def test_apps_view(self):
+        token, _ = self.login()
+        status, value = self.call("GET", "/api/servers/ubuntu24/apps", token=token)
+        self.assertEqual(status, 200, value)
+        self.assertEqual((value["record_known"], value["recorded"]), (True, {"git": "adopted"}))
+        self.assertFalse(value["lab"], "release mode")
+        self.assertFalse(value["testing"])
+        self.assertIn("git", {a["id"] for a in value["catalog"]})
+        self.assertFalse(any(a["draft"] for a in value["catalog"]), "release: no draft-only components")
+        self.assertEqual([o["id"] for o in value["operations"]], ["install", "adopt", "update", "remove"])
+        self.assertEqual(self.call("GET", "/api/servers/nosuch/apps", token=token)[0], 404)
+        self.assertEqual(self.call("GET", "/api/servers/Bad!/apps", token=token)[0], 400)
+
+    def test_plan_creation(self):
+        token, csrf = self.login()
+        with mock.patch.object(self.app, "make_app_plan", return_value="plan-1") as make:
+            status, value = self.call("POST", "/api/servers/ubuntu24/plan", {
+                "components": ["git", "git", "nginx"], "operations": ["install"], "allow_draft": "1"},
+                token=token, csrf=csrf)
+        self.assertEqual((status, value), (200, {"plan_id": "plan-1"}))
+        make.assert_called_once_with("alice", "ubuntu24", ["git", "nginx"], "install", False)
+        status, value = self.call("POST", "/api/servers/ubuntu24/plan",
+                                  {"components": ["git"], "operations": ["install", "remove"]}, token=token, csrf=csrf)
+        self.assertEqual((status, value["message"]), (400, "Choose exactly one action."))
+        status, _ = self.call("POST", "/api/servers/ubuntu24/plan",
+                              {"components": "git", "operations": ["install"]}, token=token, csrf=csrf)
+        self.assertEqual(status, 400)
+        status, value = self.call("POST", "/api/servers/ubuntu24/plan",
+                                  {"components": ["nosuchapp"], "operations": ["install"]}, token=token, csrf=csrf)
+        self.assertEqual((status, value["message"]), (400, "Unknown application."))
+        status, value = self.call("POST", "/api/servers/ubuntu24/plan",
+                                  {"components": ["git"], "operations": ["install"]}, token=token)
+        self.assertEqual((status, value["error"]), (403, "csrf"))
+        error = ValueError("Plan refused.")
+        error.issues = ["first issue", "Plan refused."]
+        with mock.patch.object(self.app, "make_app_plan", side_effect=error):
+            status, value = self.call("POST", "/api/servers/ubuntu24/plan",
+                                      {"components": ["git"], "operations": ["install"]}, token=token, csrf=csrf)
+        self.assertEqual((status, value["issues"]), (400, ["first issue"]))
+
 
 class TestingModeApiTests(ApiBase):
     TESTING = True

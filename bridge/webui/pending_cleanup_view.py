@@ -78,13 +78,24 @@ def flash(kind, code, target, expires=None):
     return {"kind": kind, "code": code, "target": target, "until": hhmm(expires)}
 
 
-def render_flash(value):
+def flash_view(value):
+    """{css, role, text} for a stored flash, or None. text is plain (not
+    HTML): the Python pages and the Node.js frontend escape it when they
+    render it, so the wording lives here only."""
     if not value:
-        return ""
+        return None
     table = END_COPY if value.get("kind") == "end" else RETRY_COPY
     (css, role), copy = table.get(value.get("code"), RETRY_COPY["refused"])
-    text = copy.format(t=esc(value.get("target")), until=esc(value.get("until") or "its expiry time"))
-    return f'<p class="{css}" role="{role}" id="flash">{text}</p>'
+    text = copy.format(t="" if value.get("target") is None else str(value.get("target")),
+                       until=value.get("until") or "its expiry time")
+    return {"css": css, "role": role, "text": text}
+
+
+def render_flash(value):
+    view = flash_view(value)
+    if view is None:
+        return ""
+    return f'<p class="{view["css"]}" role="{view["role"]}" id="flash">{esc(view["text"])}</p>'
 
 
 # --- the Workspace section (section 4) ---------------------------------------------
@@ -108,36 +119,50 @@ REPAIR_NO_EXPIRY = ("Cleanup state on the web UI host cannot be read, so automat
                     "stays reserved until the record is repaired on the host.")
 
 
+def pending_view(entries, now=None):
+    """The owner's pending cleanups as plain data (text is not HTML)."""
+
+    now = time.time() if now is None else now
+    out = []
+    for entry in entries:
+        until = hhmm(entry.get("expires"))
+        tone, chip, copy = STATES[entry["state"]]
+        if entry["state"] == "needs_repair" and entry.get("expires") is None:
+            copy = REPAIR_NO_EXPIRY
+        expiry = "—" if entry.get("expires") is None else (
+            f"{until} (expired)" if now >= entry["expires"] else until)
+        out.append({"target_id": entry["target_id"], "host": entry.get("host") or "—",
+                    "tone": tone, "chip": chip, "text": copy.format(until="" if until is None else until),
+                    "expiry": expiry, "tag": entry.get("tag"),
+                    "retry": entry["state"] != "needs_repair", "disabled": entry["state"] == "removing"})
+    return out
+
+
+PENDING_INTRO = ("These temporary connections are no longer active. Remote keys stop working at their expiry "
+                 "time, while each server name stays reserved until local retirement completes. Only you can "
+                 "see your entries.")
+
+
 def render_pending(entries, csrf_field, now=None):
     """The owner's "Pending access cleanup" section; empty when none."""
 
     if not entries:
         return ""
-    now = time.time() if now is None else now
     rows = []
-    for entry in entries:
-        target, until = esc(entry["target_id"]), esc(hhmm(entry.get("expires")))
-        tone, chip, copy = STATES[entry["state"]]
-        if entry["state"] == "needs_repair" and entry.get("expires") is None:
-            copy = REPAIR_NO_EXPIRY
-        desc = copy.format(until=until)
-        expiry = "—" if entry.get("expires") is None else (
-            f"{until} (expired)" if now >= entry["expires"] else until)
-        if entry["state"] == "needs_repair":
-            action = ""
-        else:
-            disabled = " disabled" if entry["state"] == "removing" else ""
+    for row in pending_view(entries, now):
+        target = esc(row["target_id"])
+        action = ""
+        if row["retry"]:
+            disabled = " disabled" if row["disabled"] else ""
             action = (f'<form method="post" action="/servers/{target}/cleanup/retry" class="inline">{csrf_field}'
-                      f'<input type="hidden" name="connection" value="{esc(entry.get("tag"))}">'
+                      f'<input type="hidden" name="connection" value="{esc(row["tag"])}">'
                       f'<button aria-label="Retry cleanup for {target}"{disabled}>Retry cleanup</button></form>')
-        rows.append(f'<tr><td><strong>{target}</strong></td><td><code>{esc(entry.get("host") or "—")}</code></td>'
-                    f'<td><span class="chip {tone}">{chip}</span><span class="desc">{desc}</span></td>'
-                    f'<td>{expiry}</td><td>{action}</td></tr>')
+        rows.append(f'<tr><td><strong>{target}</strong></td><td><code>{esc(row["host"])}</code></td>'
+                    f'<td><span class="chip {row["tone"]}">{esc(row["chip"])}</span><span class="desc">'
+                    f'{esc(row["text"])}</span></td><td>{esc(row["expiry"])}</td><td>{action}</td></tr>')
     return ('<section aria-labelledby="pending-cleanup-heading" class="card">'
             '<h2 id="pending-cleanup-heading">Pending access cleanup</h2>'
-            '<p class="hint">These temporary connections are no longer active. Remote keys stop working at their '
-            'expiry time, while each server name stays reserved until local retirement completes. Only you can '
-            'see your entries.</p><table><caption class="visually-hidden">Temporary server names awaiting access '
+            f'<p class="hint">{PENDING_INTRO}</p><table><caption class="visually-hidden">Temporary server names awaiting access '
             'cleanup</caption><thead><tr><th scope="col">Server</th><th scope="col">Host</th>'
             '<th scope="col">Status</th><th scope="col">Key expiry</th><th scope="col">Action</th></tr></thead>'
             f'<tbody>{"".join(rows)}</tbody></table></section>')

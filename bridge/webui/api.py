@@ -25,6 +25,8 @@ from http.server import BaseHTTPRequestHandler
 from pathlib import Path
 
 from bridge.components import run
+from bridge.webui import pending_cleanup_view as cleanup_view
+from bridge.webui.app import CATEGORY_LABELS, MAX_SELECTED, OPERATION_LABELS, TARGET_RE, managed_by
 from bridge.webui.auth import AuthError, Sessions
 from bridge.webui.version import VERSION
 
@@ -104,11 +106,13 @@ class ApiHandler(BaseHTTPRequestHandler):
             self.send({"error": error.code, "message": error.message}, error.status)
         except AuthError as error:
             self.send({"error": "refused", "message": str(error)}, HTTPStatus.BAD_REQUEST)
+        except (run.RunError, ValueError, OSError) as error:
+            # As the Python pages' "Not done": the message, then the planner's issues.
+            issues = [str(i) for i in getattr(error, "issues", []) if str(i) != str(error)]
+            self.send({"error": "refused", "message": str(error), "issues": issues}, HTTPStatus.BAD_REQUEST)
         except KeyError as error:
             message = error.args[0] if error.args else "Not found."
             self.send({"error": "not_found", "message": str(message)}, HTTPStatus.NOT_FOUND)
-        except (run.RunError, ValueError, OSError) as error:
-            self.send({"error": "refused", "message": str(error)}, HTTPStatus.BAD_REQUEST)
         except Exception:  # noqa: BLE001 - details to the terminal only
             import traceback
             traceback.print_exc()
@@ -137,9 +141,16 @@ class ApiHandler(BaseHTTPRequestHandler):
             return {"jobs": [{"id": j.id, "kind": j.kind, "target": j.target, "user": j.user,
                               "plan_id": j.plan_id, "code": None if j.finished is None else j.code}
                              for j in app.jobs.recent() if app.may_see(user, j.target, j.plan_id, j.user)]}
+        if (method, path) == ("GET", "/api/workspace"):
+            return self.workspace(token, user)
         parts = path.split("/")
         if method == "GET" and len(parts) == 4 and parts[1:3] == ["api", "servers"]:
             return self.server_record(user, parts[3])
+        if len(parts) == 5 and parts[1:3] == ["api", "servers"]:
+            if (method, parts[4]) == ("GET", "apps"):
+                return self.apps(user, parts[3])
+            if (method, parts[4]) == ("POST", "plan"):
+                return self.plan(user, parts[3], body)
         raise ApiError(HTTPStatus.NOT_FOUND, "not_found", "No such API call.")
 
     def me(self, session):
@@ -186,8 +197,54 @@ class ApiHandler(BaseHTTPRequestHandler):
         self.app.drop_pending_of(session["user"])
         return {"token": new_token, "flash": "password_changed", **self.me(self.app.sessions.get(new_token))}
 
+    def workspace(self, token, user):
+        """The flash (shown once), this user's temporary servers and their
+        pending cleanups. Copy comes from pending_cleanup_view, as plain text."""
+        hhmm = cleanup_view.hhmm
+        return {"flash": cleanup_view.flash_view(self.app.sessions.pop_flash(token)),
+                "temporary": [{"target_id": m["target_id"], "host": m["host"], "tag": m["tag"],
+                               "expires": hhmm(m["expires"])} for m in self.app.temporary_of(user)],
+                "pending": cleanup_view.pending_view(self.app.pending_cleanup_of(user))}
+
+    def target(self, user, target):
+        if not TARGET_RE.fullmatch(target):
+            raise ApiError(HTTPStatus.BAD_REQUEST, "bad_request", "Invalid server.")
+        return self.app.target_entry(target, user)  # the owner only, else KeyError
+
+    def apps(self, user, target):
+        """Everything the Applications screen shows; the frontend filters and
+        renders. Installed state comes from DSSA's install record (cached)."""
+        entry = self.target(user, target)
+        catalog = self.app.catalog()
+        record, unavailable = self.app.installed(target)
+        recorded = (record or {}).get("components", {})
+        temp = entry.get("temporary")
+        return {"target_id": target, "host": entry["host"], "lab": self.app.lab(entry),
+                "temporary": {"expires": cleanup_view.hhmm(temp["expires"])} if temp else None,
+                "testing": self.app.config.testing,
+                "record_known": record is not None, "unavailable": unavailable,
+                "recorded": {c: e.get("how") for c, e in recorded.items()},
+                "managed": managed_by(catalog, recorded),
+                "catalog": catalog, "categories": CATEGORY_LABELS,
+                "operations": [{"id": op, "label": OPERATION_LABELS[op]}
+                               for op in ("install", "adopt", "update", "remove")],
+                "max_selected": MAX_SELECTED}
+
+    def plan(self, user, target, body):
+        """One server, one action, one or more applications: one plan. Same
+        rules as the Python page: exactly one action, no repeats counted twice."""
+        operations, components = body.get("operations"), body.get("components")
+        if not isinstance(operations, list) or not isinstance(components, list) or \
+                not all(isinstance(v, str) for v in operations + components):
+            raise ApiError(HTTPStatus.BAD_REQUEST, "bad_request", "operations and components must be lists of text.")
+        if len(operations) != 1:
+            raise ValueError("Choose exactly one action.")
+        self.target(user, target)
+        plan_id = self.app.make_app_plan(user, target, list(dict.fromkeys(components)), operations[0],
+                                         body.get("allow_draft") is True)
+        return {"plan_id": plan_id}
+
     def server_record(self, user, target):
-        from bridge.webui.app import TARGET_RE
         if not TARGET_RE.fullmatch(target):
             raise ApiError(HTTPStatus.BAD_REQUEST, "bad_request", "Invalid server.")
         if target in self.app.temporary:

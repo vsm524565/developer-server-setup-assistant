@@ -14,7 +14,21 @@ writeFileSync(path.join(dir, "app.js"), "// js");
 
 // --- a fake bridge: one user, sessions, CSRF and the forced change ----------
 const state = { sessions: new Map(), mustChange: false, password: "correct horse battery", calls: [],
-  servers: [{ target_id: "web1", host: "<b>192.0.2.1</b>" }], testing: false };
+  servers: [{ target_id: "web1", host: "<b>192.0.2.1</b>" }], testing: false,
+  workspace: { flash: null, temporary: [], pending: [] }, apps: null };
+const APPS = {
+  target_id: "web1", host: "192.0.2.1", lab: false, temporary: null, testing: false,
+  record_known: true, unavailable: null, recorded: { git: "adopted" }, managed: {},
+  categories: { tool: "Tools", webserver: "Web servers" },
+  operations: [{ id: "install", label: "Install" }, { id: "adopt", label: "Adopt (let DSSA manage it)" },
+    { id: "update", label: "Update" }, { id: "remove", label: "Remove" }],
+  max_selected: 25,
+  catalog: [
+    { id: "git", name: "Git", description: "Version control <b>", category: "tool", label: "Tools", draft: false, panels: "any" },
+    { id: "nginx", name: "nginx", description: "", category: "webserver", label: "Web servers", draft: false, panels: "any" },
+  ],
+};
+state.apps = APPS;
 function me(token) {
   const s = state.sessions.get(token);
   return { user: "alice", must_change: s.mustChange, csrf: s.csrf, version: "0.5.0",
@@ -50,6 +64,13 @@ const bridge = http.createServer((req, res) => {
     if (state.sessions.get(token).mustChange) return json(403, { error: "password_change_required" });
     if (req.url === "/api/servers") return json(200, { servers: state.servers.map((s) => ({ ...s, ...(state.testing ? { lab: true } : {}) })) });
     if (req.url === "/api/jobs") return json(200, { jobs: [{ id: "j1", kind: "apply", target: "web1", user: "alice", plan_id: "p", code: null }] });
+    if (req.url === "/api/workspace") return json(200, state.workspace);
+    if (req.url === "/api/servers/web1/apps") return json(200, state.apps);
+    if (req.url === "/api/servers/web1/plan") {
+      if (value.operations.length !== 1) return json(400, { error: "refused", message: "Choose exactly one action.", issues: [] });
+      if (value.components.includes("bad")) return json(400, { error: "refused", message: "Plan refused.", issues: ["<i>issue</i>"] });
+      return json(200, { plan_id: "p-1" });
+    }
     if (req.url === "/api/servers/web1") return json(200, { target_id: "web1", components: [{ id: "git", how: "adopted", recorded_at: "2026-12-01", packages: [{ package: "git", version: "2.43" }] }] });
     if (req.url.startsWith("/api/servers/")) return json(404, { error: "not_found", message: "No saved server named nosuch." });
     return json(404, { error: "not_found" });
@@ -98,6 +119,10 @@ async function post(p, fields, cookie) {
 async function login(password = state.password) {
   const r = await post("/login", { user: "alice", password });
   return { r, cookie: (r.headers.get("set-cookie") || "").split(";")[0] };
+}
+async function loginWithCsrf() {
+  const { cookie } = await login();
+  return { cookie, csrf: csrfOf(await (await get("/servers", cookie)).text()) };
 }
 function csrfOf(page) {
   return /name="csrf" value="([^"]+)"/.exec(page)[1];
@@ -226,12 +251,12 @@ test("log out ends the bridge session and clears the cookie", async () => {
 
 test("screens not yet ported are forwarded with the session and the body", async () => {
   const { cookie } = await login();
-  const r = await post("/servers/web1/plan", { csrf: "c", component: "nginx", operation: "install" }, cookie);
+  const r = await post("/servers/scan", { csrf: "c", name: "web2", host: "192.0.2.2" }, cookie);
   assert.equal(r.status, 200);
-  assert.ok((await r.text()).includes("python page /servers/web1/plan"));
+  assert.ok((await r.text()).includes("python page /servers/scan"));
   const seen = upstreamSeen.at(-1);
   assert.equal(seen.cookie, cookie);
-  assert.equal(seen.body, "csrf=c&component=nginx&operation=install");
+  assert.equal(seen.body, "csrf=c&name=web2&host=192.0.2.2");
   const forwarded = await get("/servers/add?x=1", cookie);
   assert.equal(forwarded.headers.get("x-upstream"), "python");
   assert.equal(forwarded.headers.get("x-dssa-served-by"), "pages");
@@ -280,4 +305,59 @@ test("configuration refuses a public listener or a non-loopback pages URL", () =
   const config = configFromEnv({ DSSA_BRIDGE_SOCKET: "/s", DSSA_PAGES_URL: "http://127.0.0.1:1" });
   assert.equal(config.host, "127.0.0.1");
   assert.equal(config.secure, true);
+});
+
+test("workspace is served by the frontend with the flash, temporary servers and pending cleanups", async () => {
+  const { cookie } = await login();
+  state.workspace = {
+    flash: { css: "notice ok", role: "status", text: "Temporary access to <tmp1> was removed." },
+    temporary: [{ target_id: "tmp1", host: "192.0.2.9", tag: "tag-1", expires: "10:00 UTC" }],
+    pending: [{ target_id: "old1", host: "192.0.2.8", tone: "warn", chip: "Cleanup pending", text: "Key expires.",
+      expiry: "09:00 UTC", tag: "tag-0", retry: true, disabled: false }],
+  };
+  const r = await get("/", cookie);
+  assert.equal(r.headers.get("x-dssa-served-by"), "frontend");
+  const page = await r.text();
+  assert.ok(page.includes('<p class="notice ok" role="status" id="flash">Temporary access to &lt;tmp1&gt; was removed.</p>'));
+  assert.ok(page.includes('action="/servers/tmp1/end"'));
+  assert.ok(page.includes('name="connection" value="tag-1"'));
+  assert.ok(page.includes('action="/servers/old1/cleanup/retry"'));
+  assert.ok(page.includes("Pending access cleanup"));
+  state.workspace = { flash: null, temporary: [], pending: [] };
+  const plain = await (await get("/", cookie)).text();
+  assert.ok(!plain.includes("This setup only") && !plain.includes("Pending access cleanup"));
+});
+
+test("applications: selection, filters and installed state from the bridge", async () => {
+  const { cookie } = await login();
+  const r = await get("/servers/web1/apps?sel=git&sel=nosuch&q=GIT&app=git", cookie);
+  assert.equal(r.headers.get("x-dssa-served-by"), "frontend");
+  const page = await r.text();
+  assert.ok(page.includes('<span class="chip ok">Installed (adopted)</span>'));
+  assert.ok(page.includes("Version control &lt;b&gt;"), "descriptions are escaped");
+  assert.ok(page.includes('<span id="sel-count" tabindex="-1">1</span>'), "unknown selections dropped");
+  assert.ok(page.includes('value="update" data-needs="1" required checked'), "installed selection defaults to update");
+  assert.ok(!page.includes('value="nginx" data-id'), "nginx filtered out by the search");
+  assert.ok(page.includes('<h2 id="selected-app" tabindex="-1">Git</h2>'));
+  assert.ok(page.includes('<div id="draft-choice" hidden></div>'), "release: no draft choice");
+  state.apps = { ...APPS, record_known: false, unavailable: "Could not log in..", recorded: {} };
+  const down = await (await get("/servers/web1/apps", cookie)).text();
+  assert.ok(down.includes("Installed state unavailable: Could not log in. Every action"));
+  state.apps = APPS;
+  assert.equal((await get("/servers/Bad%20Name/apps", cookie)).status, 400);
+});
+
+test("plan creation posts to the bridge and redirects to the plan", async () => {
+  const { cookie, csrf } = await loginWithCsrf();
+  let r = await post("/servers/web1/plan", { csrf, component: "git", operation: "install" }, cookie);
+  assert.equal(r.status, 303);
+  assert.equal(r.headers.get("location"), "/plans/p-1");
+  const sent = state.calls.at(-1);
+  assert.deepEqual(sent.body, { components: ["git"], operations: ["install"], allow_draft: false });
+  r = await post("/servers/web1/plan", { csrf, component: "bad", operation: "install" }, cookie);
+  assert.equal(r.status, 400);
+  const page = await r.text();
+  assert.ok(page.includes("<li>&lt;i&gt;issue&lt;/i&gt;</li>") && page.includes('href="/servers/web1/apps"'));
+  r = await post("/servers/web1/plan", { csrf: "wrong", component: "git", operation: "install" }, cookie);
+  assert.equal(r.status, 403);
 });
