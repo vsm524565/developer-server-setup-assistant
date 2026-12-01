@@ -417,10 +417,10 @@
         {
           "type": "dnf_vendor_repository",
           "repository_id": "caddy",
-          "baseurl": "https://dl.cloudsmith.io/public/caddy/stable/rpm/el/10/x86_64",
-          "key_url": "https://dl.cloudsmith.io/public/caddy/stable/gpg.key",
-          "key_fingerprint": "65760C51EDEA2017CEA2CA15155B6D79CA56EA34",
-          "key_path": "/etc/pki/rpm-gpg/caddy.asc",
+          "baseurl": "https://download.copr.fedorainfracloud.org/results/@caddy/caddy/epel-10-x86_64/",
+          "key_url": "https://download.copr.fedorainfracloud.org/results/@caddy/caddy/pubkey.gpg",
+          "key_fingerprint": "4A76F92FF6D40440F8FC4F36C52191B1D605147E",
+          "key_path": "/etc/pki/rpm-gpg/caddy-copr.asc",
           "repo_path": "/etc/yum.repos.d/caddy.repo"
         },
         {

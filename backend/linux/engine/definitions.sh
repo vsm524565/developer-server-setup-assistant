@@ -36,10 +36,10 @@ def token_re: "^[a-z0-9][a-z0-9._-]{0,63}$";
 # An apt suite may have path parts, e.g. noble/mongodb-org/8.0 for MongoDB (4.47).
 def suite_re: "^[a-z0-9][a-z0-9._-]{0,63}(/[a-z0-9][a-z0-9._-]{0,63}){0,3}$";
 def host_re: "^[A-Za-z0-9][A-Za-z0-9.-]{0,252}$";
-def url_re: "^https://[A-Za-z0-9.-]+(/[A-Za-z0-9._~/-]*)?$";
+def url_re: "^https://[A-Za-z0-9.-]+(/[A-Za-z0-9._~@/-]*)?$";
 # A signing key URL may carry a simple query (keyserver lookups); the key
 # is checked against its fingerprint after download anyway (4.47).
-def key_url_re: "^https://[A-Za-z0-9.-]+(/[A-Za-z0-9._~/-]*)?([?][A-Za-z0-9=&_.-]{1,200})?$";
+def key_url_re: "^https://[A-Za-z0-9.-]+(/[A-Za-z0-9._~@/-]*)?([?][A-Za-z0-9=&_.-]{1,200})?$";
 def fpr_re: "^[0-9A-F]{40}$";
 def hook_re: "^[a-z][a-z0-9_]{0,63}$";
 

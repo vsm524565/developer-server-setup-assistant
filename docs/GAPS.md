@@ -1,5 +1,18 @@
 # DSSA review gaps
 
+- [LOW] OpenLiteSpeed's EL variants retain the lab-verified `lsws.service`.
+  The Ubuntu package uses canonical `lshttpd.service` with `lsws.service`
+  as an alias. Confirm the EL package's canonical unit before changing its
+  existing service handling; this Ubuntu fix does not broaden EL support.
+
+- [LOW] Plesk 18.0.82 reached the accepted administrator/license handoff,
+  but its vendor installer left the legacy `/usr/bin/composer` wrapper
+  broken after a download-size mismatch. The PHP Composer extension is
+  installed and its Composer 2.8.12 works with Plesk's PHP runtimes;
+  bare shell Composer also needs a PHP executable on PATH. Accept the panel
+  installation boundary only; general shell Composer and post-license
+  domain integration are not established by that acceptance.
+
 - [LOW] Pending-cleanup browser verification covered light rendering,
   light and dark CSS contrast, keyboard focus, and pure HTML submission.
   Browser dark-mode emulation, a browser session with JavaScript disabled,

@@ -74,11 +74,11 @@
         },
         {
           "type": "service_enable",
-          "unit": "lsws.service"
+          "unit": "lshttpd.service"
         },
         {
           "type": "service_start",
-          "unit": "lsws.service"
+          "unit": "lshttpd.service"
         }
       ],
       "verification": [
@@ -90,7 +90,7 @@
         },
         {
           "type": "service_active",
-          "unit": "lsws.service"
+          "unit": "lshttpd.service"
         },
         {
           "type": "tcp_listening",
@@ -171,11 +171,11 @@
         },
         {
           "type": "service_enable",
-          "unit": "lsws.service"
+          "unit": "lshttpd.service"
         },
         {
           "type": "service_start",
-          "unit": "lsws.service"
+          "unit": "lshttpd.service"
         }
       ],
       "verification": [
@@ -187,7 +187,7 @@
         },
         {
           "type": "service_active",
-          "unit": "lsws.service"
+          "unit": "lshttpd.service"
         },
         {
           "type": "tcp_listening",
@@ -268,11 +268,11 @@
         },
         {
           "type": "service_enable",
-          "unit": "lsws.service"
+          "unit": "lshttpd.service"
         },
         {
           "type": "service_start",
-          "unit": "lsws.service"
+          "unit": "lshttpd.service"
         }
       ],
       "verification": [
@@ -284,7 +284,7 @@
         },
         {
           "type": "service_active",
-          "unit": "lsws.service"
+          "unit": "lshttpd.service"
         },
         {
           "type": "tcp_listening",

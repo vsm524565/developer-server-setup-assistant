@@ -39,7 +39,7 @@ MOCKS = {
                       "varnish": ["varnish.service"], "haproxy": ["haproxy.service"],
                       "postfix": ["postfix.service"], "clamav-freshclam": ["clamav-freshclam.service"],
                       "caddy": ["caddy.service"], "elasticsearch": ["elasticsearch.service"],
-                      "mongodb-org": ["mongod.service"], "openlitespeed": ["lsws.service"],
+                      "mongodb-org": ["mongod.service"], "openlitespeed": ["lshttpd.service", "lsws.service"],
                       "opensearch": ["opensearch.service"], "php8.2-fpm": ["php8.2-fpm.service"],
                       "php8.3-fpm": ["php8.3-fpm.service"], "php8.4-fpm": ["php8.4-fpm.service"]},
         "autostart": {"php-fpm": ["php8.3-fpm.service"]},
@@ -91,7 +91,8 @@ COMMON = {
                    "postgresql.service": [5432], "redis-server.service": [6379], "valkey.service": [6379],
                    "memcached.service": [11211], "varnish.service": [6081], "postfix.service": [25],
                    "caddy.service": [80, 443], "elasticsearch.service": [9200], "mongod.service": [27017],
-                   "lsws.service": [8088, 7080], "opensearch.service": [9200]},
+                   "lsws.service": [8088, 7080], "lshttpd.service": [8088, 7080],
+                   "opensearch.service": [9200]},
 }
 
 
@@ -249,8 +250,12 @@ class InstallTests(ComponentServer):
 
     def test_vendor_keys_are_the_verified_ones(self):
         # Each vendor step carries the fingerprint checked on 2026-11-21.
-        expected = {"caddy": "65760C51EDEA2017CEA2CA15155B6D79CA56EA34",
-                    "openlitespeed": "3E892522DB44E1B063D366C5011AA62DEDA1F085",
+        # Caddy: Cloudsmith key for apt; Copr @caddy/caddy key for EL10 (2026-12-01).
+        caddy = {(st["type"], st["key_fingerprint"]) for v in load("caddy")["variants"]
+                 for st in v["steps"] if st["type"].endswith("_vendor_repository")}
+        self.assertEqual(caddy, {("apt_vendor_repository", "65760C51EDEA2017CEA2CA15155B6D79CA56EA34"),
+                                 ("dnf_vendor_repository", "4A76F92FF6D40440F8FC4F36C52191B1D605147E")})
+        expected = {"openlitespeed": "3E892522DB44E1B063D366C5011AA62DEDA1F085",
                     "mongodb": "4B0752C1BCA238C0B4EE14DC41DE058A4E7DCA05",
                     "elasticsearch": "46095ACC8548582C1A2699A9D27D666CD88E42B4",
                     "opensearch": "A8B2D9E04CD51FEF6AA2DB53BA81D99981191457"}
