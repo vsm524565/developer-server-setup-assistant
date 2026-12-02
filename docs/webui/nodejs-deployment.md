@@ -1,7 +1,7 @@
 # Deploying the Node.js frontend (0.5.0)
 
 Layers: **browser → HTTPS proxy (nginx/aaPanel, your domain) → Node.js
-frontend (loopback) → Python bridge (Unix socket API + loopback pages) →
+frontend (loopback) → Python bridge (Unix socket API only) →
 Bash backend → servers over SSH.** Design: `docs/design/nodejs-frontend.md`.
 
 ## Pieces
@@ -56,3 +56,24 @@ password self-service, inventory, report/link ownership, Batch and internal
 port isolation. Keep the previous pilot release and proxy target for rollback;
 define the state restore boundary before permitting new production writes.
 Do not delete the Python reference handlers until deployed-browser acceptance.
+
+## Controller deployment record (2026-12-02)
+
+Checkpoint `7828d7c` (0.5.0) serves production HTTPS :8443 through
+`dssa-frontend` on `127.0.0.1:18449` and the socket-only `dssa-bridge`.
+The template's port 18446 remains assigned to isolated staging :8444.
+Production uses `/var/lib/dssa-webui`; staging uses
+`/var/lib/dssa-webui-next`. Their accounts are managed separately.
+Both ports currently share the host's `dssa_session` cookie: signing into
+one replaces the other instance's browser session, without changing either
+account's password. Use separate hostnames when simultaneous access is needed.
+Production's 0.4.0 `dssa-webui-pilot` is stopped/disabled, retained for rollback.
+
+Backup: `/var/backups/dssa-webui-pilot/pre-7828d7ccddfe-20261202T060334Z`.
+Evidence and rollback instructions:
+`/home/vivek/dssa-lab-evidence/production-cutover-20261202/`.
+The 17/17 HTTPS acceptance checks and owner sign-in passed. Internal TCP
+listeners are unreachable from the workstation and the bridge socket denies
+users outside its group. Existing users/inventory were preserved at cutover;
+the owner later authorized a password reset and completed first-sign-in change.
+Do not automatically restore old state over writes made after cutover.

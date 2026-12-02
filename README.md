@@ -3,6 +3,13 @@
 A developer-focused Linux server preparation tool being built as part of a
 hands-on DevOps engineering project.
 
+The current controller release is **0.5.0**, with a native Node.js frontend,
+a socket-only Python bridge, and the Bash/SSH backend. See the
+[release notes](docs/releases/0.5.0.md) and
+[deployment guide](docs/webui/nodejs-deployment.md). Deployment packages ship
+supported variants only; OS and version support follows each component's
+definition, rather than the original platform roadmap below.
+
 ## Problem
 
 Developers frequently receive a Linux server for deploying an application,
@@ -44,7 +51,7 @@ Server Details
 → Validation
 → Readiness Report
 
-## Initial Platform Support
+## Original Platform Roadmap (historical)
 
 V1 development will initially target:
 

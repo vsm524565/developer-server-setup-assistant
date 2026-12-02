@@ -1,18 +1,30 @@
 # DSSA review gaps
 
-- [IMPLEMENTED; DEPLOYED ACCEPTANCE PENDING] Waiting terminal jobs now have
+- [LOW] Production :8443 and staging :8444 use the same host and session
+  cookie name. Browser cookies are not isolated by port, so signing into
+  one instance replaces the browser cookie used for the other. Account
+  passwords are unchanged. Use separate hostnames for simultaneous sessions.
+
+- [RESOLVED 2026-12-02] Waiting terminal jobs now have
   an owner-only Stop control (pages/API/Node, CSRF-protected). It terminates
   the local process group and waits for confirmed completion, including
   descendants retaining stdout. A remote installer may continue: Report is
   required before retrying; cancellation never claims rollback. Automated
   real-process and owner-boundary tests cover the former indefinite wait.
+  Live staging Stop returned exit -15 before sudo input; a separate Git
+  verification completed with exit 0 and no package changes.
 
-- [RESOLVED IN SOURCE] Native Node completed/historical reports, Secret Share
+- [RESOLVED 2026-12-02] Native Node completed/historical reports, Secret Share
   recovery and Batch form/detail/actions replace HTML forwarding. Custom
   known_hosts and non-default SSH-port recovery checks now use the same
   identity and pin file for authorization and launch. Node share-body and
-  Stop CSRF regressions are present. Final deployed-browser acceptance is
-  still owner-gated; local fixture tests do not imply a live cutover.
+  Stop CSRF regressions are present. Checkpoint `7828d7c` passed bounded
+  staging acceptance and production cutover (17/17 HTTPS checks); the owner
+  signed in on production. See docs/releases/0.5.0.md for coverage limits.
+
+- [LOW] Live browser screenshot capture and keyboard submission automation
+  timed out. Local keyboard checks and 28 live light/dark desktop/mobile
+  DOM layout checks passed; no live screenshot visual-review claim is made.
 
 - [LOW] Recovery pin validation invokes ssh-keygen while holding App.lock.
   Subprocess deadlines bound the wait, but slow key reads can delay other
