@@ -103,6 +103,7 @@ class HttpBase(unittest.TestCase):
         patcher.start()
         self.addCleanup(patcher.stop)
         self.app = App(self.config)
+        self.addCleanup(self.app.shares.detach)
         self.app.users.add("alice", "correct horse battery")
         handler = type("H", (Handler,), {"app": self.app, "secure": False})
         self.httpd = ThreadingHTTPServer(("127.0.0.1", 0), handler)

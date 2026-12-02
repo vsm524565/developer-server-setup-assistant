@@ -229,7 +229,7 @@ class ApiTests(ApiBase):
     def test_plan_calls_and_refusals(self):
         token, csrf = self.login()
         self.assertEqual(self.call("GET", "/api/plans/not-a-plan", token=token)[0], 400)
-        with mock.patch("bridge.webui.plan_view.plan_state", return_value=({"historical": True}, {})):
+        with mock.patch("bridge.webui.report_view.get_view", return_value={"historical": True}):
             self.assertEqual(self.call("GET", f"/api/plans/{self.PLAN_ID}", token=token), (200, {"historical": True}))
         base = f"/api/plans/{self.PLAN_ID}"
         with mock.patch.object(self.app, "approve") as approve:

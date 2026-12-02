@@ -93,13 +93,16 @@ const bridge = http.createServer((req, res) => {
       return json(200, { target_id: "web2", temporary: value.pending === "temp" });
     }
     if (req.url === "/api/servers/tmp1/end" || req.url === "/api/servers/tmp1/cleanup/retry") { state.ended = [req.url, value]; return json(200, {}); }
+    if (req.url === "/api/batch") return json(200, {testing:false,servers:state.servers,components:[{id:"git",name:"Git"}],operations:["install"]});
+    if (req.url === "/api/plan") {state.batchCreated=value;return json(200,{plan_id:PLAN});}
     if (req.url === `/api/plans/${PLAN}`) return json(200, state.plan);
     if (req.url === `/api/plans/${PLAN}/approve`) { state.approved = value; return json(200, {}); }
     if (req.url === `/api/plans/${PLAN}/apply`) return json(400, { error: "refused", message: "Apply refused: <expired>.", issues: [] });
     if (req.url === `/api/plans/${PLAN}/report`) return json(200, { job_id: "00112233aabbccdd" });
-    if (req.url === `/api/plans/${PLAN}/share`) return json(200, { job_id: "00112233aabbccdd" });
-    if (req.url === "/api/jobs/00112233aabbccdd") return json(200, { id: "00112233aabbccdd", kind: "apply", plan_id: PLAN, target: "web1", user: "alice" });
+    if (req.url === `/api/plans/${PLAN}/share`) { state.shareBody=value;return json(200, { job_id: "00112233aabbccdd" }); }
+    if (req.url === "/api/jobs/00112233aabbccdd") return json(200, { id: "00112233aabbccdd", kind: "apply", plan_id: PLAN, target: "web1", user: "alice", can_stop:true });
     if (req.url.startsWith("/api/jobs/00112233aabbccdd/poll")) return json(200, { offset: 3, text: "<a>", running: true, exit_code: null, seen: req.url });
+    if (req.url === "/api/jobs/00112233aabbccdd/stop") {state.stopRequested=true;return json(200,{stop_requested:true});}
     if (req.url === "/api/jobs/00112233aabbccdd/input") return json(200, { sent: true, line: value.line });
     if (req.url.startsWith("/api/jobs/")) return json(404, { error: "not_found", message: "No such run." });
     if (req.url === "/api/servers/web1") return json(200, { target_id: "web1", components: [{ id: "git", how: "adopted", recorded_at: "2026-12-01", packages: [{ package: "git", version: "2.43" }] }] });
@@ -280,19 +283,16 @@ test("log out ends the bridge session and clears the cookie", async () => {
   assert.equal((await get("/servers", cookie)).headers.get("location"), "/login");
 });
 
-test("screens not yet ported are forwarded with the session and the body", async () => {
-  const { cookie } = await login();
-  const r = await post("/plan", { csrf: "c", targets: "web1", components: "git" }, cookie);
-  assert.equal(r.status, 200);
-  assert.ok((await r.text()).includes("python page /plan"));
-  const seen = upstreamSeen.at(-1);
-  assert.equal(seen.cookie, cookie);
-  assert.equal(seen.body, "csrf=c&targets=web1&components=git");
-  const forwarded = await get("/batch?x=1", cookie);
-  assert.equal(forwarded.headers.get("x-upstream"), "python");
-  assert.equal(forwarded.headers.get("x-dssa-served-by"), "pages");
-  assert.equal((await get("/servers", cookie)).headers.get("x-dssa-served-by"), "frontend");
-  assert.equal(upstreamSeen.at(-1).url, "/batch?x=1");
+test("batch form and creation are native and forward only structured selections", async () => {
+  const {cookie,csrf}=await loginWithCsrf();
+  const page=await get("/batch",cookie);
+  assert.equal(page.status,200);
+  assert.equal(page.headers.get("x-dssa-served-by"),"frontend");
+  assert.ok((await page.text()).includes('action="/plan"'));
+  const r=await post("/plan",{csrf,targets:"web1",components:"git",operation:"install"},cookie);
+  assert.equal(r.status,303);
+  assert.equal(r.headers.get("location"),`/plans/${PLAN}`);
+  assert.deepEqual(state.batchCreated,{targets:["web1"],components:["git"],operation:"install",all_or_nothing:false,allow_draft:false});
 });
 
 test("static files are served locally; others 404", async () => {
@@ -323,7 +323,7 @@ test("an unreachable bridge is a 502 page, not a crash", async () => {
     const r = await fetch(`http://127.0.0.1:${other.address().port}/servers`, { redirect: "manual", headers: { cookie: "dssa_session=t1" } });
     assert.equal(r.status, 502);
     const forwarded = await fetch(`http://127.0.0.1:${other.address().port}/batch`, { redirect: "manual" });
-    assert.equal(forwarded.status, 502);
+    assert.equal(forwarded.status, 303, "anonymous native page requires login");
   } finally {
     other.close();
   }
@@ -336,6 +336,7 @@ test("configuration refuses a public listener or a non-loopback pages URL", () =
   const config = configFromEnv({ DSSA_BRIDGE_SOCKET: "/s", DSSA_PAGES_URL: "http://127.0.0.1:1" });
   assert.equal(config.host, "127.0.0.1");
   assert.equal(config.secure, true);
+  assert.equal(configFromEnv({ DSSA_BRIDGE_SOCKET: "/s" }).bridgeSocket, "/s");
 });
 
 test("workspace is served by the frontend with the flash, temporary servers and pending cleanups", async () => {
@@ -410,16 +411,17 @@ test("plan page: the bridge decides, the frontend renders escaped controls", asy
   assert.ok((await p.text()).includes("Apply refused: &lt;expired&gt;."));
   p = await post(`/plans/${PLAN}/report`, { csrf }, cookie);
   assert.equal(p.headers.get("location"), "/jobs/00112233aabbccdd");
-  state.plan = { historical: true };
+  state.plan = { ...PLAN_VIEW, historical: true, legacy: false, report: {state:"missing",rows:[],panels:[]} };
   const historical = await get(`/plans/${PLAN}`, cookie);
-  assert.equal(historical.headers.get("x-dssa-served-by"), "pages", "read-only historical page is forwarded");
-  state.plan = { ...PLAN_VIEW, already_run: { status: "completed", outcomes: "cyberpanel: installed" } };
+  assert.equal(historical.headers.get("x-dssa-served-by"), "frontend", "historical report is rendered natively");
+  state.plan = { ...PLAN_VIEW, already_run: { status: "completed", outcomes: "cyberpanel: installed" }, report: {state:"missing",rows:[],panels:[]} };
   const ran = await get(`/plans/${PLAN}`, cookie);
-  assert.equal(ran.headers.get("x-dssa-served-by"), "pages", "the saved report and password link stay Python's");
-  p = await post(`/plans/${PLAN}/share`, { csrf }, cookie);
+  assert.equal(ran.headers.get("x-dssa-served-by"), "frontend", "completed report is rendered natively");
+  p = await post(`/plans/${PLAN}/share`, { csrf, connection:"saved:web1" }, cookie);
+  assert.deepEqual(state.shareBody,{connection:"saved:web1"});
   assert.equal(p.headers.get("location"), "/jobs/00112233aabbccdd", "the owner's new password link");
   state.plan = PLAN_VIEW;
-  assert.equal((await get("/plans/not-a-plan", cookie)).headers.get("x-dssa-served-by"), "pages");
+  assert.equal((await get("/plans/not-a-plan", cookie)).headers.get("x-dssa-served-by"), "frontend");
 });
 
 test("run page, polling and terminal input", async () => {
@@ -472,4 +474,15 @@ test("add server: form, host-key scan, refusals and enrolment", async () => {
   r = await post("/servers/tmp1/cleanup/retry", { csrf, connection: "tag-0" }, cookie);
   assert.deepEqual(state.ended, ["/api/servers/tmp1/cleanup/retry", { connection: "tag-0" }]);
   assert.equal((await post("/servers/scan", { csrf: "bad", name: "x" }, cookie)).status, 403);
+});
+
+test("owner Stop form posts CSRF and redirects to the same run", async () => {
+  const {cookie,csrf}=await loginWithCsrf();
+  const p=await get("/jobs/00112233aabbccdd",cookie);
+  assert.ok((await p.text()).includes('Stop run'));
+  state.stopRequested=false;
+  const refused=await post("/jobs/00112233aabbccdd/stop",{csrf:"wrong"},cookie);
+  assert.equal(refused.status,403);assert.equal(state.stopRequested,false);
+  const answer=await post("/jobs/00112233aabbccdd/stop",{csrf},cookie);
+  assert.equal(answer.headers.get("location"),"/jobs/00112233aabbccdd");assert.equal(state.stopRequested,true);
 });

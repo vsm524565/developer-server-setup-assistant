@@ -236,10 +236,10 @@ class TestingPlanTests(ReleaseBase):
         self.assertNotIn("draft", body.lower())
 
     def test_batch_page_offers_no_controls(self):
-        self.app.batches["b1"] = {"plans": [self.PLAN_ID], "user": "alice", "jobs": [], "state": "planned"}
+        self.app.batches["0123456789abcdef"] = {"plans": [self.PLAN_ID], "user": "alice", "jobs": [], "state": "planned"}
         self.patched(self.stored_plan())
         cookie = self.login()
-        _, body = self.request("GET", "/batches/b1", cookie=cookie)
+        _, body = self.request("GET", "/batches/0123456789abcdef", cookie=cookie)
         self.assertIn("cannot run in this release", body)
         self.assertNotIn("Approve batch", body)
         self.assertNotIn("lab servers only", body)

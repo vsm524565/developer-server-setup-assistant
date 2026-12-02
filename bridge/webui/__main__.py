@@ -57,10 +57,13 @@ def main(argv=None):
     srv.add_argument("--testing", action="store_true")
     srv.add_argument("--api-socket")
     srv.add_argument("--api-group")
+    srv.add_argument("--api-only", action="store_true", help="Unix API only; no Python HTTP pages")
     sub.add_parser("version")
     owners = sub.add_parser("plan-owners")
     owners.add_argument("--dry-run", action="store_true")
     args = parser.parse_args(argv)
+    if args.command == "serve" and args.api_only and not args.api_socket:
+        parser.error("--api-only requires --api-socket")
     if args.command == "version":
         print(VERSION)
         return 0
@@ -113,7 +116,11 @@ def main(argv=None):
         if bool(args.cert) != bool(args.key):
             print("ERROR: --cert and --key go together.", file=sys.stderr)
             return 2
-        serve(App(cfg), args.host, args.port, args.cert, args.key, args.api_socket, args.api_group)
+        if args.api_only:
+            from bridge.webui.app import serve_api_only
+            serve_api_only(App(cfg), args.api_socket, args.api_group)
+        else:
+            serve(App(cfg), args.host, args.port, args.cert, args.key, args.api_socket, args.api_group)
         return 0
     return 2
 

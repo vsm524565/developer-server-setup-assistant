@@ -1,0 +1,13 @@
+import test from 'node:test';
+import assert from 'node:assert/strict';
+import {reportBody,planReportPage} from '../src/reports.mjs';
+import {text} from '../src/html.mjs';
+const me={user:'alice',csrf:'csrf'};
+const panel={title:'aaPanel login',url:'https://192.0.2.1:12345/aapanel',username:'aapanel',checked:'HTTPS page',missing_host:false,password_file:'/root/.dssa/aapanel-password',share:null};
+const view={plan_id:'id',historical:true,target_id:'server',operation:'install',package_manager:'apt',host_key:'SHA256:key',created_at:'now',changes:['aapanel'],skipped:[],held:[],steps:[],report:{state:'ready',status:'completed',finished_at:null,rows:[{component:'aapanel',outcome:'installed'}],panels:[panel]}};
+test('report without owner share never invents link or recovery',()=>{const body=text(reportBody(me,view));assert.match(body,/aaPanel login/);assert.doesNotMatch(body,/Secret Share password link|Make a new password link/)});
+test('owner report renders escaped link, expiry and selected recovery connection',()=>{const v=structuredClone(view);v.report.panels[0].share={state:'ready',link:'https://secret.example/#v1.synthetic',expires:'2030-01-01',reveal_limit:10,connections:[{id:'saved:web',label:'<script>bad</script>'}]};const body=text(reportBody(me,v));assert.match(body,/name="connection"/);assert.match(body,/10 reveals/);assert.match(body,/&lt;script&gt;/);assert.doesNotMatch(body,/<script>bad/)});
+test('all status content is escaped and historical plan stays read-only',()=>{const v=structuredClone(view);v.report.status='<script>';const body=text(planReportPage(me,'0.5.0',v));assert.match(body,/&lt;script&gt;/);assert.match(body,/which has ended/);assert.doesNotMatch(body,/Approve plan|Run verification/)});
+test('failed and pending links offer only the expected recovery controls',()=>{for(const state of ['failed','pending','expired']){const v=structuredClone(view);v.report.panels[0].share={state,reason:'Network failed',expires:'2030',connections:[]};const body=text(reportBody(me,v));assert.doesNotMatch(body,/Secret Share password link/);if(state==='pending')assert.match(body,/being made/);else assert.match(body,/connect to this server again/)}});
+
+test('completed report is inserted into the native plan main with report control',()=>{const v=structuredClone(view);v.historical=false;v.already_run={status:'completed',outcomes:'aapanel: installed'};const body=text(planReportPage(me,'0.5.0',v));assert.match(body,/Already run/);assert.match(body,/Saved run report/);assert.ok(body.indexOf('Saved run report')<body.indexOf('</main>'));assert.match(body,/\/plans\/id\/report/)});

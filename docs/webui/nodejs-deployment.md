@@ -8,7 +8,7 @@ Bash backend → servers over SSH.** Design: `docs/design/nodejs-frontend.md`.
 
 | Piece | Runs as | Listens | Template |
 |---|---|---|---|
-| Python bridge | `dssa-webui` | `127.0.0.1:18445` (pages), `/run/dssa-bridge/bridge.sock` (API, 0660) | `deploy/systemd/dssa-bridge.service` |
+| Python bridge | `dssa-webui` | `/run/dssa-bridge/bridge.sock` (API, 0660; `--api-only`) | `deploy/systemd/dssa-bridge.service` |
 | Node.js frontend | `dssa-frontend` (in group `dssa-webui`) | `127.0.0.1:18446` | `deploy/systemd/dssa-frontend.service` |
 | HTTPS proxy | nginx | your domain, 443 | `deploy/nginx/dssa-frontend.conf` |
 
@@ -18,20 +18,19 @@ Bash backend → servers over SSH.** Design: `docs/design/nodejs-frontend.md`.
   approvals, the audit log and the SSH key under `/var/lib/dssa-webui`.
 - Release mode is the default (no lab or draft UI). `--testing` on the bridge
   is for lab use only.
-- Screens not yet ported are forwarded by the frontend to the bridge's
-  pages with the same session; nothing extra is exposed. Every answer's
-  `X-DSSA-Served-By` header says which side served it (`frontend` or
-  `pages`). Ported: login/logout, password, Workspace, Saved servers, a
-  server's record, Applications and plan creation, the plan page with
-  approve/apply/Report/Resume, Runs, the run page with polling and terminal
-  input, Add server with host-key scan and enrolment, End access and
-  cleanup retry. Still Python: the read-only page of a plan from an ended connection (saved report,
-  Secret Share), Batch.
+- Node renders all browser screens, including completed/historical reports,
+  owner-only Secret Share recovery and Batch. Every response carries
+  `X-DSSA-Served-By: frontend`. Production bridge units use `--api-only`: no Python HTTP listener.
+  Reference handlers remain in source for regression comparison only.
+- `DSSA_PAGES_URL` is an optional legacy setting, not a frontend dependency.
 
 ## Install
 
 1. `bash docs/webui/package-release.sh REVISION OUTDIR`; copy the archive,
-   check its SHA-256, extract to `/opt/dssa-releases/<name>` (root-owned).
+   check its SHA-256, extract to `/opt/dssa-releases/<name>`. Normalize the
+   extracted tree to `root:root` and remove group/other write permissions
+   before starting services. Tar extraction can preserve the builder's UID
+   and group-write bits, which the definition loader correctly refuses.
 2. Create the `dssa-frontend` system user; add it to group `dssa-webui`.
 3. Install the two units (set `WorkingDirectory` to the release), then
    `systemctl enable --now dssa-bridge dssa-frontend`.
@@ -46,3 +45,14 @@ Extract the new release next to the old one, back up `/var/lib/dssa-webui`,
 point both units' `WorkingDirectory` at the new folder, restart both. To roll
 back, point them at the previous folder and restart. Restarting signs
 everyone out and ends temporary connections; do it while no run is active.
+
+## Cutover acceptance
+
+Use production state (`/var/lib/dssa-webui/.config/dssa-webui` on the lab
+pilot), not staging's separate users and inventory. With no active runs,
+back up state, service units and nginx configuration. Test nginx before
+switching the public endpoint to the loopback Node listener. Verify login,
+password self-service, inventory, report/link ownership, Batch and internal
+port isolation. Keep the previous pilot release and proxy target for rollback;
+define the state restore boundary before permitting new production writes.
+Do not delete the Python reference handlers until deployed-browser acceptance.

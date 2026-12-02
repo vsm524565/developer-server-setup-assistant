@@ -1,9 +1,12 @@
-# Node.js frontend — design (draft for Codex decision)
+# Node.js frontend — implementation and release gates
 
-Status: proposal, 2026-12-01. No Node.js code exists yet; `frontend/` is empty.
-Target layers (ARCHITECTURE.md, owner 2026-12-01):
-**Node.js frontend → Python bridge → Bash backend → agentless SSH → servers.**
-Today `bridge/webui/app.py` (Python) renders every HTML page itself.
+Status: 2026-12-02 implementation covers all browser screens, including
+saved reports, Secret Share recovery and Batch. Node 22 has no npm dependencies.
+**HTTPS proxy → Node frontend → Python bridge API (Unix socket) → Bash → SSH.**
+Python HTML reference handlers remain in source for regression comparison;
+production units use `--api-only` with no Python HTTP listener.
+the Node server no longer forwards browser HTML requests to them. Production
+cutover and the final deployed-browser acceptance remain owner-gated.
 
 ## Goals and rules
 
@@ -19,8 +22,9 @@ Today `bridge/webui/app.py` (Python) renders every HTML page itself.
 
 ## Bridge JSON API (new `bridge/webui/api.py`, thin layer over `App`)
 
-Listens on `127.0.0.1` only (or a 0600 Unix socket) and accepts requests only
-with the frontend's shared key (file in the 0700 state folder). Every call
+Listens on a 0660 Unix socket owned by the bridge account and the
+`dssa-webui` group. Filesystem permissions authorize the frontend service.
+Every call
 except login carries the user's session token; every change carries the
 session's CSRF token, checked by the bridge as today.
 
@@ -29,9 +33,9 @@ session's CSRF token, checked by the bridge as today.
 | Account | `POST /api/login`, `POST /api/logout`, `GET /api/me` (user, must_change, version, mode), `POST /api/account/password` |
 | Servers | `GET /api/servers`, `POST /api/servers/scan`, `POST /api/servers/enrol`, `POST /api/servers/{t}/end`, `POST /api/servers/{t}/cleanup/retry` |
 | Apps | `GET /api/servers/{t}/apps` (catalog, installed state, panel ownership) |
-| Plans | `POST /api/servers/{t}/plan`, `POST /api/plan` (batch), `GET /api/plans/{id}` (steps as displayed, plan hash, risky names), `POST /api/plans/{id}/approve`, `/apply`, `/report`, `/resume` |
-| Runs | `GET /api/jobs`, `GET /api/jobs/{id}/poll?offset=`, `POST /api/jobs/{id}/input` |
-| Batches | `GET /api/batches/{id}`, `POST /api/batches/{id}/approve`, `/apply` |
+| Plans | `POST /api/servers/{t}/plan`, `POST /api/plan` (one or more targets), `GET /api/plans/{id}` (steps as displayed, plan hash, risky names), `POST /api/plans/{id}/approve`, `/apply`, `/report`, `/resume`, `/share` |
+| Runs | `GET /api/jobs`, `GET /api/jobs/{id}`, `GET /api/jobs/{id}/poll?offset=`, `POST /api/jobs/{id}/input`, `POST /api/jobs/{id}/stop` |
+| Batches | `GET /api/batch` (form), `GET /api/batches/{id}`, `POST /api/batches/{id}/approve`, `/apply` |
 
 The forced password change applies to the API exactly as to pages: until it
 is done, everything but `/api/me`, `/api/account/password` and logout answers
@@ -50,7 +54,7 @@ Source: `dssa-lab-evidence/nodejs-ui-outline/outline.md` (Antigravity).
    `BLOCKED` / "Not available for this OS in this release."), plus `state`
    (`needs_approval`, `approved_by`, `approved_by_other`, `used`,
    `already_run`, `historical`, `release_refused`), `runnable`, `plan_hash`,
-   `issues`, and risky confirmations as `[{name, verb, warnings}]`. The
+   `issues`, and risky confirmations as `[{name, what, warnings}]`. The
    frontend never derives these itself.
 4. Workspace: `GET /api/workspace` returns temporary connections and the
    pending-cleanup rows with their fixed status codes (`removing`,
@@ -59,9 +63,10 @@ Source: `dssa-lab-evidence/nodejs-ui-outline/outline.md` (Antigravity).
 5. Add server: `409` answers keep the non-leaking split (owner-specific
    codes only for the owner, one generic code otherwise); scans return
    `{pending, keys}` and never echo the SSH password.
-6. Secret Share: `GET /api/plans/{id}/access` is read-only and owner-only
-   (`ready` with link and expiry, `pending`, `failed` with a fixed reason);
-   it never creates a link.
+6. Secret Share: authenticated `GET /api/plans/{id}` includes allowlisted
+   report access and share fields; password links and recovery choices are
+   present only for their recorded owner. Reads never create a link;
+   `POST /api/plans/{id}/share` performs owner-authorized renewal.
 7. Password change success returns `{"flash": "password_changed"}` so the
    frontend can confirm it; the new session token comes back only in the
    frontend↔bridge response, never in a URL.
@@ -71,23 +76,23 @@ Source: `dssa-lab-evidence/nodejs-ui-outline/outline.md` (Antigravity).
 ```
 frontend/
   package.json          name, version (= ../VERSION), "type": "module", no dependencies
-  src/server.mjs        HTTPS server, security headers (same CSP as today), routing
-  src/bridge.mjs        API client: shared key, session cookie → token, timeouts
+  src/server.mjs        loopback HTTP server, security headers, native routing
+  src/bridge.mjs        API client: Unix socket, session cookie → token, timeouts
   src/html.mjs          tagged-template HTML with mandatory escaping
-  src/pages/*.mjs       one module per screen (login, workspace, servers, add,
-                        apps, plan, batch, run, runs, password)
-  static/app.js, style.css   moved from bridge/webui/static
+  src/*.mjs             account, workspace, server, plan/run, report and batch renderers
+  # shared assets remain in bridge/webui/static and are served locally by Node
   test/*.test.mjs       node --test
 ```
 
 Sessions: the frontend sets the browser cookie (HttpOnly, SameSite=Strict,
 Secure) with the bridge's session token and forwards it; it keeps no session
-state. TLS terminates at the frontend; the bridge is loopback-only.
+state. TLS terminates at the HTTPS proxy; Node listens on loopback and the API
+uses the private Unix socket.
 
 ## Migration order (Python pages keep working until each is replaced)
 
-The Node server reverse-proxies every not-yet-ported path to the existing
-Python web UI, so there is one URL throughout.
+The Node server renders every browser screen from structured bridge data.
+Unknown paths return a native 404; Python reference pages are not forwarded.
 
 1. Bridge API: `api.py` + tests for each call (authorisation, CSRF, forced
    change, release mode, ownership). No page changes.
@@ -102,15 +107,17 @@ Python web UI, so there is one URL throughout.
    Python HTML pages and keep `bridge/webui` as the API only (also ends the
    2,480-line `app.py` problem).
 
-Status (2026-12-01): steps 1-6 done (step 6: Add server, host-key scan,
-enrolment, End access and cleanup retry, decided in
-`bridge/webui/servers_view.py`; step 5: plan page, approve, apply,
-Report/Resume, run page, polling and terminal input; the plan page's rules
-are decided once in `bridge/webui/plan_view.py` for both renderers). Ported screens keep the Python pages'
-markup byte for byte (tests/backend/test_frontend_integration.py compares
-both sides), so `style.css` and `app.js` need no change until step 8.
-State-dependent wording (flashes, cleanup states) comes from the bridge as
-plain text and is escaped by the frontend, so it lives in Python only.
+Status (2026-12-02): steps 1–7 and native Batch form/detail/actions are
+implemented. Reports are allowlisted structured data, with owner-only links
+and explicitly selected recovery connections. Batch ownership, per-plan
+hashes, typed approvals, release refusal and sequential execution remain in
+the bridge. An owner-only Stop control releases waiting local jobs; it does
+not claim remote installers stopped or rollback completed. Run Report before
+retrying a stopped remote operation.
+
+The final public switch is pending owner approval and deployed-browser
+acceptance. Python reference handler deletion is a separate cleanup after
+that acceptance; there is no browser HTML fallback in the Node frontend.
 
 ## Tests
 
@@ -121,17 +128,12 @@ plain text and is escaped by the frontend, so it lives in Python only.
 - Antigravity → Gemini: browser E2E on the lab controller per step, from the
   UI outline in `dssa-lab-evidence/nodejs-ui-outline/outline.md`.
 
-## Work split (Codex decides only)
+## Decisions in force
 
-| Step | Claude Code | Antigravity → Gemini |
-|---|---|---|
-| 1 | `bridge/webui/api.py`, tests | review API contract |
-| 2–7 | `frontend/` modules + `node --test`, per step | screen outline, accessibility review, E2E checklist and run |
-| 8 | remove Python pages, packaging adds `frontend/` | final E2E on .109 |
-
-## Decisions needed (Codex / owner)
-
-1. No npm dependencies in v1 (recommended) or a framework (e.g. Express/Next)?
-2. Bridge API on loopback TCP with a shared key, or a 0600 Unix socket?
-3. Release target: ship step 2–3 as 0.5.0, or wait for the full replacement?
-4. Controller deployment: two systemd services (frontend, bridge) — approve?
+- No npm dependencies; Node 22 built-ins only.
+- Unix socket API, mode 0660, group `dssa-webui`.
+- Two services: bridge and frontend; TLS terminates at nginx/aaPanel.
+- Preserve production state at cutover; never substitute staging state.
+- Preserve the prior pilot, nginx configuration and state backup for rollback.
+- Staging deployment, production cutover, push and merge require the applicable
+  owner approval; local implementation and fixture tests do not authorize them.

@@ -78,6 +78,7 @@ class Job:
         self.outcome = None
         self._master = None
         self._process = None
+        self._stop_requested = False
 
     # --- lifecycle ---------------------------------------------------------
 
@@ -187,10 +188,44 @@ class Job:
 
     # --- operator interaction -----------------------------------------------
 
+    def stop(self):
+        """Stop this local process group; completion is confirmed by _read.
+
+        Closing SSH cannot promise that an already-running remote installer
+        stopped. Its retained transaction must be checked before retrying.
+        """
+        with self.lock:
+            if self.finished is not None or self._process is None:
+                raise ValueError("The run has finished.")
+            if self._stop_requested:
+                return
+            self._stop_requested = True
+            process = self._process
+            try:
+                os.killpg(process.pid, signal.SIGTERM)
+            except ProcessLookupError:
+                pass
+        _Buffer(self).write(b"\n[DSSA: stop requested; check Report before retrying. A remote installer may continue.]\n")
+
+        def finish_stop():
+            # The leader can exit while descendants retain its output pipe.
+            # Wait for confirmed job completion, then stop the whole group.
+            deadline = time.monotonic() + 5
+            while time.monotonic() < deadline:
+                if self.finished is not None:
+                    return
+                time.sleep(0.05)
+            if self.finished is None:
+                try:
+                    os.killpg(process.pid, signal.SIGKILL)
+                except ProcessLookupError:
+                    pass
+        threading.Thread(target=finish_stop, daemon=True).start()
+
     def send(self, text):
         """Pass one line the operator typed to the server's terminal."""
 
-        if self.finished is not None or self._master is None:
+        if self.finished is not None or self._master is None or self._stop_requested:
             raise ValueError("The run has finished.")
         data = text.encode()
         if len(data) > MAX_INPUT or b"\n" in data or b"\r" in data:

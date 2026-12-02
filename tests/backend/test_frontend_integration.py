@@ -69,6 +69,7 @@ class FrontendBase(unittest.TestCase):
                 (definitions / f"{component}.json").write_text(json.dumps(data))
         self.config = Config(base / "webui", definitions_dir=definitions, testing=self.TESTING)
         self.app = App(self.config)
+        self.addCleanup(self.app.shares.detach)
         self.app.users.add("alice", PASSWORD)
         self.config.inventory.write_text("{}")
         for name, value in (("list_targets", [{"target_id": "web1", "host": "192.0.2.1", "lab": True}]),
@@ -318,7 +319,7 @@ class FrontendIntegrationTests(FrontendBase):
             # A plan that ran shows its saved report and the owner's password
             # link: the Python page's until step 7, forwarded unchanged.
             response, body = self.request("GET", f"/plans/{self.PLAN_ID}", cookie=cookie)
-            self.assertEqual(response.getheader("X-DSSA-Served-By"), "pages")
+            self.assertEqual(response.getheader("X-DSSA-Served-By"), "frontend")
             self.assertIn("Already run", body)
             self.assertIn("Saved run report", body)
         with self.plan_scenario(self.stored_plan(), passed), \
@@ -326,10 +327,38 @@ class FrontendIntegrationTests(FrontendBase):
                 mock.patch.object(self.app, "plan_owners", {self.PLAN_ID: {"owner": "alice", "target": "web1", "connection": None}}), \
                 mock.patch.object(self.app, "connection_host", return_value=None):
             response, body = self.request("GET", f"/plans/{self.PLAN_ID}", cookie=cookie)
-            self.assertEqual(response.getheader("X-DSSA-Served-By"), "pages", body[-600:])
+            self.assertEqual(response.getheader("X-DSSA-Served-By"), "frontend", body[-600:])
             self.assertIn("Saved run report", body)
         response, _ = self.request("GET", "/plans/" + "f" * 36, cookie=cookie)
-        self.assertEqual(response.getheader("X-DSSA-Served-By"), "pages", "an invalid ID is the Python page's")
+        self.assertEqual(response.getheader("X-DSSA-Served-By"), "frontend")
+
+    def test_batch_form_and_creation_use_native_bridge_contract(self):
+        _, cookie = self.login()
+        response, body = self.request("GET", "/batch", cookie=cookie)
+        self.assertEqual(response.status, 200)
+        self.assertEqual(response.getheader("X-DSSA-Served-By"), "frontend")
+        self.assertIn('action="/plan"', body)
+        self.assertNotIn('name="allow_draft"', body)
+        token = re.search(r'name="csrf" value="([^"]+)"', body).group(1)
+        with mock.patch.object(self.app, "make_plans", return_value=[self.PLAN_ID]) as make:
+            response, _ = self.request("POST", "/plan", {"csrf": token, "targets": "web1", "components": "git", "operation": "install"}, cookie)
+        self.assertEqual(response.status, 303)
+        self.assertEqual(response.getheader("Location"), f"/plans/{self.PLAN_ID}")
+        make.assert_called_once_with("alice", ["web1"], ["git"], "install", False, False)
+
+    def test_native_batch_details_keep_hashes_and_owner_boundary(self):
+        _, cookie = self.login()
+        bid = self.app.new_batch("alice", [self.PLAN_ID])
+        with self.plan_scenario(self.stored_plan(), {"passed": True, "verification_only": False, "issues": []}):
+            response, body = self.request("GET", f"/batches/{bid}", cookie=cookie)
+            self.assertEqual(response.status, 200)
+            self.assertEqual(response.getheader("X-DSSA-Served-By"), "frontend")
+            self.assertIn("Plan hash", body)
+            self.app.users.add("bob", "another long password")
+            other = "dssa_session=" + self.app.sessions.login("bob", "another long password")
+            response, body = self.request("GET", f"/batches/{bid}", cookie=other)
+            self.assertEqual(response.status, 404)
+            self.assertNotIn("Plan hash", body)
 
     def test_approve_apply_report_through_the_frontend(self):
         _, cookie = self.login()

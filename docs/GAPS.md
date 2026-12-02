@@ -1,15 +1,22 @@
 # DSSA review gaps
 
-- [MEDIUM] A web UI run that waits for terminal input has no time limit.
-  DSSA's runner and jobs (`bridge/webui/jobs.py`, `dssa-run.sh`) never end
-  an idle run, so it depends on the server's sudo password timeout. On
-  lab VM 192.168.56.110 (Ubuntu 24.04) `sudo -p PROMPT: true` with no input
-  was still waiting after 9 min 52 s (reproduced 2026-12-01), and a step-4
-  verification run waited past 10 minutes until its controller-side SSH was
-  stopped. While it waits the server counts as running: End access answers
-  "busy" and the temporary-access sweeper cannot end it. Nothing runs as
-  root before the password. Needs a decision: an input-wait limit in the
-  runner, a Stop control for the run's owner, or both.
+- [IMPLEMENTED; DEPLOYED ACCEPTANCE PENDING] Waiting terminal jobs now have
+  an owner-only Stop control (pages/API/Node, CSRF-protected). It terminates
+  the local process group and waits for confirmed completion, including
+  descendants retaining stdout. A remote installer may continue: Report is
+  required before retrying; cancellation never claims rollback. Automated
+  real-process and owner-boundary tests cover the former indefinite wait.
+
+- [RESOLVED IN SOURCE] Native Node completed/historical reports, Secret Share
+  recovery and Batch form/detail/actions replace HTML forwarding. Custom
+  known_hosts and non-default SSH-port recovery checks now use the same
+  identity and pin file for authorization and launch. Node share-body and
+  Stop CSRF regressions are present. Final deployed-browser acceptance is
+  still owner-gated; local fixture tests do not imply a live cutover.
+
+- [LOW] Recovery pin validation invokes ssh-keygen while holding App.lock.
+  Subprocess deadlines bound the wait, but slow key reads can delay other
+  requests. A separately reviewed lock-scope refactor remains deferred.
 
 - [LOW] Recovery review discovery emits ResourceWarning for unclosed file
   handles after adding ShareStore controller locks. Ensure App test teardown

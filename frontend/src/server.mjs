@@ -1,7 +1,7 @@
 // DSSA Node.js frontend (0.5.0). The browser talks only to this server.
 // Ported screens are rendered here from the bridge's JSON API (Unix socket);
-// every other path is forwarded to the Python pages on loopback, with the
-// same session, until its screen is ported (docs/design/nodejs-frontend.md).
+// all browser pages are rendered here; the Python reference pages are not
+// exposed through this frontend (docs/design/nodejs-frontend.md).
 // No npm dependencies: Node 22 built-ins only.
 
 import http from "node:http";
@@ -12,19 +12,19 @@ import { bridgeClient, BridgeError } from "./bridge.mjs";
 import * as pages from "./pages.mjs";
 import * as workspace from "./workspace.mjs";
 import * as plans from "./plans.mjs";
+import * as reports from "./reports.mjs";
+import * as batches from "./batches.mjs";
 import * as servers from "./servers.mjs";
 
 const COOKIE = "dssa_session";
 const MAX_FORM = 64 * 1024;
 const STATIC_TYPES = { "style.css": "text/css; charset=utf-8", "app.js": "text/javascript; charset=utf-8" };
-const HOP_BY_HOP = new Set(["connection", "keep-alive", "proxy-authenticate", "proxy-authorization",
-  "te", "trailer", "transfer-encoding", "upgrade", "host"]);
 const TARGET_RE = /^[a-z0-9][a-z0-9_-]{0,63}$/;
 const PLAN_ID_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/;
 const JOB_ID_RE = /^[0-9a-f]{16}$/;
 const PLAN_ACTIONS = new Set(["approve", "apply", "report", "resume", "share"]);
 
-// Plan and run paths ported in step 5 (others under /plans and /jobs are forwarded).
+// Native plan/run routes; unknown paths are rejected by the frontend.
 function runScreen(method, parts) {
   if (parts[1] === "plans" && PLAN_ID_RE.test(parts[2] || "")) {
     return (method === "GET" && parts.length === 3) ||
@@ -32,7 +32,7 @@ function runScreen(method, parts) {
   }
   if (parts[1] === "jobs" && parts.length >= 3 && parts[2] !== "") {
     return (method === "GET" && parts.length === 3) || (method === "GET" && parts.length === 4 && parts[3] === "poll") ||
-      (method === "POST" && parts.length === 4 && parts[3] === "input");
+      (method === "POST" && parts.length === 4 && ["input", "stop"].includes(parts[3]));
   }
   return false;
 }
@@ -83,15 +83,17 @@ export function createFrontend(config) {
   const call = bridgeClient(config.bridgeSocket);
   const version = config.version;
   const secure = config.secure !== false;
-  const pagesUrl = new URL(config.pagesUrl);
-  if (pagesUrl.protocol !== "http:" || !["127.0.0.1", "localhost", "[::1]"].includes(pagesUrl.hostname)) {
-    throw new Error("The Python pages must be on a loopback http:// address.");
+  // Accept old deployment settings, but no browser page is proxied there.
+  if (config.pagesUrl) {
+    const legacyPagesUrl = new URL(config.pagesUrl);
+    if (legacyPagesUrl.protocol !== "http:" || !["127.0.0.1", "localhost", "[::1]"].includes(legacyPagesUrl.hostname)) {
+      throw new Error("The Python reference pages must be on a loopback http:// address.");
+    }
   }
   const staticFiles = Object.fromEntries(Object.keys(STATIC_TYPES).map(
     (name) => [name, readFileSync(path.join(config.staticDir, name))]));
 
-  // Which side answered: a ported screen ("frontend") or a forwarded Python
-  // page ("pages"). Lets an operator see the migration state on a live server.
+  // Every browser page is now rendered by this frontend.
   function send(res, status, body, extra = {}) {
     const data = Buffer.from(String(body));
     res.writeHead(status, { "Content-Type": "text/html; charset=utf-8", "Content-Length": data.length,
@@ -125,36 +127,6 @@ export function createFrontend(config) {
 
   async function form(req) {
     return new URLSearchParams((await readBody(req)).toString("utf8"));
-  }
-
-  // --- the Python pages, for screens not yet ported --------------------------
-  function forward(req, res, body) {
-    const headers = {};
-    for (const [key, value] of Object.entries(req.headers)) {
-      if (!HOP_BY_HOP.has(key.toLowerCase())) headers[key] = value;
-    }
-    headers.host = pagesUrl.host;
-    if (body) headers["content-length"] = String(body.length);
-    const upstream = http.request({ hostname: pagesUrl.hostname, port: pagesUrl.port, path: req.url,
-      method: req.method, headers, timeout: 120000 }, (answer) => {
-      // The frontend's security headers replace the upstream's (one copy each).
-      const own = securityHeaders(secure);
-      const replaced = new Set(Object.keys(own).map((k) => k.toLowerCase()));
-      const out = {};
-      for (const [key, value] of Object.entries(answer.headers)) {
-        const lower = key.toLowerCase();
-        if (!HOP_BY_HOP.has(lower) && !replaced.has(lower)) out[key] = value;
-      }
-      res.writeHead(answer.statusCode, { ...out, ...own, "X-DSSA-Served-By": "pages" });
-      answer.pipe(res);
-    });
-    upstream.on("timeout", () => upstream.destroy(new Error("timeout")));
-    upstream.on("error", () => {
-      if (!res.headersSent) send(res, 502, pages.errorPage(null, version, "Not available", "The DSSA pages are not reachable."));
-      else res.destroy();
-    });
-    if (body) upstream.end(body);
-    else req.pipe(upstream);
   }
 
   // --- ported screens ---------------------------------------------------------
@@ -205,10 +177,16 @@ export function createFrontend(config) {
     const addPath = route === "GET /servers/add" || route === "POST /servers/scan" || route === "POST /servers/enrol" ||
       (req.method === "POST" && parts[1] === "servers" &&
         ((parts.length === 4 && parts[3] === "end") || (parts.length === 5 && parts[3] === "cleanup" && parts[4] === "retry")));
-    const native = runPath || addPath || route === "GET /" || route === "GET /account/password" || route === "POST /account/password" ||
+    const batchPath = route === "GET /batch" || route === "POST /plan" ||
+      (parts[1] === "batches" && /^[0-9a-f]{16}$/.test(parts[2] || "") &&
+       ((req.method === "GET" && parts.length === 3) ||
+        (req.method === "POST" && parts.length === 4 && ["approve", "apply"].includes(parts[3]))));
+    const native = batchPath || runPath || addPath || route === "GET /" || route === "GET /account/password" || route === "POST /account/password" ||
       route === "GET /servers" || route === "GET /jobs" || serverScreen ||
       (req.method === "GET" && parts.length === 3 && parts[1] === "servers" && parts[2] !== "add");
-    if (!native) return forward(req, res);
+    if (!native) {
+      return send(res, 404, pages.errorPage(null, version, "Not found", "No such page."));
+    }
 
     const { token, me } = await session(req);
     if (!me) return redirect(res, "/login");
@@ -231,6 +209,7 @@ export function createFrontend(config) {
         throw error;
       }
     }
+    if (batchPath) return batchScreen(req, res, route, parts, token, me);
     if (serverScreen) return applications(req, res, url, parts, token, me);
     if (runPath) return runs(req, res, url, parts, token, me);
     if (addPath) return addServer(req, res, parts, token, me);
@@ -326,6 +305,30 @@ export function createFrontend(config) {
     }
   }
 
+  async function batchScreen(req, res, route, parts, token, me) {
+    try {
+      if (route === "GET /batch") return send(res, 200, batches.formPage(me, version, await call("GET", "/api/batch", { token })));
+      if (req.method === "GET") return send(res, 200, batches.batchPage(me, version, await call("GET", `/api/batches/${parts[2]}`, { token })));
+      const fields = await form(req);
+      const csrf = fields.get("csrf") || "";
+      if (route === "POST /plan") {
+        const answer = await call("POST", "/api/plan", { token, csrf, body: {
+          targets: fields.getAll("targets"), components: fields.getAll("components"),
+          operation: fields.get("operation") || "install", all_or_nothing: fields.get("all_or_nothing") === "1",
+          allow_draft: fields.get("allow_draft") === "1" } });
+        return redirect(res, answer.plan_id ? `/plans/${answer.plan_id}` : `/batches/${answer.batch_id}`);
+      }
+      const names = {};
+      for (const [key, value] of fields) if (key.startsWith("name_")) names[key.slice(5)] = value;
+      await call("POST", `/api/batches/${parts[2]}/${parts[3]}`, { token, csrf,
+        body: { names, reviewed: fields.get("reviewed") === "1" } });
+      return redirect(res, `/batches/${parts[2]}`);
+    } catch (error) {
+      if (!(error instanceof BridgeError) || error.status >= 500) throw error;
+      return send(res, error.status, workspace.notDonePage(me, version, error.message, error.issues || [], "/batch"));
+    }
+  }
+
   function sendJson(res, status, value) {
     const data = Buffer.from(JSON.stringify(value));
     res.writeHead(status, { "Content-Type": "application/json", "Content-Length": data.length,
@@ -345,7 +348,7 @@ export function createFrontend(config) {
         const view = await call("GET", `/api/plans/${id}`, { token });
         // A plan that has run shows its saved report, the panel login and the
         // owner's password link: still the Python page's until step 7.
-        if (view.historical || view.already_run) return forward(req, res);
+        if (view.report || view.historical) return send(res, 200, reports.planReportPage(me, version, view));
         return send(res, 200, plans.planPage(me, version, view));
       }
       if (kind === "plans" && action === "approve") {
@@ -364,6 +367,10 @@ export function createFrontend(config) {
       if (action === "poll") {
         const offset = url.searchParams.get("offset") ?? "0";
         return sendJson(res, 200, await call("GET", `/api/jobs/${id}/poll?offset=${encodeURIComponent(offset)}`, { token }));
+      }
+      if (action === "stop") {
+        await call("POST", `/api/jobs/${id}/stop`, { token, csrf, body: {} });
+        return redirect(res, `/jobs/${id}`);
       }
       if (action === "input") {
         return sendJson(res, 200, await call("POST", `/api/jobs/${id}/input`, { token, csrf,
@@ -405,8 +412,8 @@ export function configFromEnv(env = process.env) {
   if (!["127.0.0.1", "::1", "localhost"].includes(host)) {
     throw new Error("The frontend listens on loopback only; put the HTTPS proxy (nginx/aaPanel) in front of it.");
   }
-  if (!env.DSSA_BRIDGE_SOCKET || !env.DSSA_PAGES_URL) {
-    throw new Error("Set DSSA_BRIDGE_SOCKET and DSSA_PAGES_URL.");
+  if (!env.DSSA_BRIDGE_SOCKET) {
+    throw new Error("Set DSSA_BRIDGE_SOCKET.");
   }
   return {
     host,

@@ -16,7 +16,6 @@ WorkingDirectory=/opt/dssa-releases/CURRENT/frontend
 Environment=DSSA_FRONTEND_HOST=127.0.0.1
 Environment=DSSA_FRONTEND_PORT=18446
 Environment=DSSA_BRIDGE_SOCKET=/run/dssa-bridge/bridge.sock
-Environment=DSSA_PAGES_URL=http://127.0.0.1:18445
 Environment=DSSA_FRONTEND_SECURE=1
 ExecStart=/opt/dssa-node/current/bin/node src/server.mjs
 Restart=on-failure

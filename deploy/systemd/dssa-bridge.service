@@ -1,7 +1,7 @@
 # DSSA Python bridge (0.5.0): runs the Bash backend, holds sessions, plans,
 # approvals and the audit log. Serves the JSON API for the Node.js frontend on
-# a Unix socket, and the not-yet-ported pages on loopback HTTP for the
-# frontend to forward. Adjust paths; see docs/webui/nodejs-deployment.md.
+# a Unix socket only. Node renders all browser screens.
+# Adjust paths; see docs/webui/nodejs-deployment.md.
 [Unit]
 Description=DSSA bridge (Python)
 After=network-online.target
@@ -17,7 +17,7 @@ Environment=DSSA_WEBUI_HOME=/var/lib/dssa-webui/.config/dssa-webui
 # Only the frontend's account is added to the dssa-webui group.
 RuntimeDirectory=dssa-bridge
 RuntimeDirectoryMode=0750
-ExecStart=/usr/bin/python3 -m bridge.webui serve --host 127.0.0.1 --port 18445 --api-socket /run/dssa-bridge/bridge.sock
+ExecStart=/usr/bin/python3 -m bridge.webui serve --api-only --api-socket /run/dssa-bridge/bridge.sock
 Restart=on-failure
 NoNewPrivileges=yes
 ProtectSystem=strict

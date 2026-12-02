@@ -52,7 +52,8 @@ export function planPage(me, version, v) {
 
 export function jobPage(me, version, job) {
   const body = html`<p>${job.kind} of plan <a href="/plans/${job.plan_id}">${job.plan_id}</a> on ${job.target}</p><pre id="terminal" data-job="${job.id}"></pre><form id="input" method="post" action="/jobs/${job.id}/input">${csrfField(me)}<label>Type into the server's terminal (for example the sudo password; it is not shown or stored): <input type="password" name="line" autocomplete="off"></label><button>Send</button></form><p id="status"></p>`;
-  return layout("Run", body, me, version);
+  const stop = job.can_stop ? html`<form method="post" action="/jobs/${job.id}/stop">${csrfField(me)}<p>Stop closes the SSH connection. A remote installer may continue; check Report before retrying.</p><button>Stop run</button></form>` : "";
+  return layout("Run", html`${body}${stop}`, me, version);
 }
 
 // The Python pages' answer to an expired form (CSRF).

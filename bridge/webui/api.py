@@ -29,7 +29,7 @@ from bridge.components import run
 from bridge.components.approval import CONFIRMATION, ApprovalError
 from bridge.webui import pending_cleanup_view as cleanup_view
 from bridge.webui import enrol as enrolment
-from bridge.webui import plan_view
+from bridge.webui import plan_view, report_view, batch_view
 from bridge.webui import servers_view
 from bridge.webui.app import (CATEGORY_LABELS, JOB_ID_RE, MAX_SELECTED, OPERATION_LABELS, PLAN_ID_RE, TARGET_RE,
                               managed_by)
@@ -158,7 +158,19 @@ class ApiHandler(BaseHTTPRequestHandler):
         if (method, path) == ("POST", "/api/servers/enrol"):
             fields = self.texts(body, ("pending", "password", "fingerprint"))
             return servers_view.enrol(self.app, user, fields["pending"], fields["password"], fields["fingerprint"])
+        if (method, path) == ("GET", "/api/batch"):
+            return batch_view.get_form(app, user)
+        if (method, path) == ("POST", "/api/plan"):
+            return batch_view.create(app, user, body)
         parts = path.split("/")
+        if len(parts) in (4, 5) and parts[1:3] == ["api", "batches"]:
+            bid = parts[3]
+            if method == "GET" and len(parts) == 4:
+                return batch_view.get_view(app, user, bid)
+            if method == "POST" and len(parts) == 5 and parts[4] == "approve":
+                return batch_view.approve(app, user, bid, body.get("names", {}), body.get("reviewed") is True)
+            if method == "POST" and len(parts) == 5 and parts[4] == "apply":
+                return batch_view.apply(app, user, bid)
         if method == "GET" and len(parts) == 4 and parts[1:3] == ["api", "servers"]:
             return self.server_record(user, parts[3])
         if len(parts) == 5 and parts[1:3] == ["api", "servers"]:
@@ -292,7 +304,7 @@ class ApiHandler(BaseHTTPRequestHandler):
         """The plan page's state; approve, apply, report and resume. Each
         refusal (ApprovalError, RunError) is a 400 with its message."""
         if (method, action) == ("GET", None):
-            return plan_view.plan_state(self.app, user, plan_id)[0]
+            return report_view.get_view(self.app, user, plan_id)
         if method != "POST" or not PLAN_ID_RE.fullmatch(plan_id):
             raise ApiError(HTTPStatus.NOT_FOUND, "not_found", "No such API call.")
         if action == "approve":
@@ -322,13 +334,20 @@ class ApiHandler(BaseHTTPRequestHandler):
         if job is None or not self.app.may_see_job(user, job):
             raise KeyError("No such run.")
         if (method, action) == ("GET", None):
-            return {"id": job.id, "kind": job.kind, "plan_id": job.plan_id, "target": job.target, "user": job.user}
+            return {"id": job.id, "kind": job.kind, "plan_id": job.plan_id, "target": job.target, "user": job.user,
+                    "can_stop": job.user == user and getattr(job, "finished", None) is None}
         if (method, action) == ("GET", "poll"):
             query = urllib.parse.parse_qs(urllib.parse.urlsplit(self.path).query)
             offset = (query.get("offset") or ["0"])[0]
             if not offset.isdigit():
                 raise KeyError("No such run.")
             return job.view(int(offset))
+        if (method, action) == ("POST", "stop"):
+            if job.user != user:
+                raise ApprovalError("Only the user who started this run can stop it.")
+            job.stop()
+            self.app.audit(user, "job_stop_requested", job=job.id, plan_id=job.plan_id, target=job.target)
+            return {"stop_requested": True}
         if (method, action) == ("POST", "input"):
             # Only the user who started the run types into it (sudo, confirmations).
             if job.user != user:

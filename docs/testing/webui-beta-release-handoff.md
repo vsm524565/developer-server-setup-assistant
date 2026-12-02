@@ -1,5 +1,36 @@
 # DSSA Web UI beta and release handoff
 
+## Current release standing (2026-12-02)
+
+The verified panel promotion checkpoint is `13d0ab5`, deployed to release-mode
+staging on :8444; :8443 remains the 0.4.0 pilot. Its package contains 39
+applications and 96 supported variants, with no drafts shipped. aaPanel's
+exact Debian 13/Rocky 10.2 scopes and CyberPanel's exact AlmaLinux 10.3 scope
+passed full Web UI Apply, report, Secret Share reveal and panel sign-in.
+The earlier CyberPanel missing-administrator claim was a browser-input test
+error; see [panel credentials](../design/panel-credentials.md).
+
+Node-native completed/historical reports, Secret Share recovery and Batch,
+an owner-only Stop control, and API-only bridge startup are implemented in
+the next source checkpoint. Local fixture browser checks cover keyboard
+login, 28 light/dark desktop/mobile page layouts without viewport overflow,
+and JavaScript-disabled catalog/password forms. Screenshot capture was not
+available; these checks do not replace final deployed-browser acceptance.
+See [Node deployment](../webui/nodejs-deployment.md) and [gaps](../GAPS.md).
+
+Next gated actions: owner-approved staging rollout and live browser checks
+for that new checkpoint, then separately approved production cutover using
+production state and a tested rollback boundary. No repeat panel installs
+are required solely to reconfirm the already accepted installation paths.
+
+## Historical beta record (superseded planning notes)
+
+The remaining sections preserve earlier proposals and observations. Their
+old hold lists and proposed follow-ups are historical, not current release
+blockers. Current definitions, acceptance evidence and the standing above
+are authoritative.
+
+
 Recorded against `architecture/layered-platform` at `592f383`. The private
 pilot serves that theme revision. The beta ran on disposable DSSA VMs only.
 This note records evidence and proposed work. No support flags changed.

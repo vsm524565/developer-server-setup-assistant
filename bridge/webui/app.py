@@ -1146,7 +1146,8 @@ class App:
         return record, None
 
     def env(self, target=None):
-        env = dict(os.environ, DSSA_INVENTORY_FILE=self.inventory(target))
+        env = dict(os.environ, DSSA_INVENTORY_FILE=self.inventory(target),
+                   DSSA_KNOWN_HOSTS=str(self.config.known_hosts))
         if target in self.temporary:
             env["DSSA_KNOWN_HOSTS"] = self.access(target)["known_hosts"]
             env.pop("DSSA_SSH_KEY", None)
@@ -1354,23 +1355,32 @@ class App:
                             "label": f"{meta['target_id']} (this setup only, access ends {ends})"})
         return out
 
+    def share_pin_location(self, target):
+        """The same explicit known_hosts and host:port identity for listing
+        and authorization; never substitute another server's default pin."""
+        meta = self.temporary.get(target)
+        entry = meta.get("entry", {}) if meta else next(
+            (e for e in self.targets() if e["target_id"] == target), {})
+        host = self.host_of(target)
+        port = int(entry.get("port", 22))
+        if not 1 <= port <= 65535:
+            raise ValueError("Invalid SSH port.")
+        identity = host if port == 22 else f"[{host}]:{port}"
+        path = self.access(target).get("known_hosts") or str(self.config.known_hosts)
+        return identity, path
+
     def listed_keys(self, target):
-        """For listing only (no process is started, reading history stays
-        offline): the fingerprints pinned for a server, read in Python.
-        The run is authorized by pinned_keys (ssh-keygen), as approval is."""
+        """Offline listing only; pinned_keys authorizes with ssh-keygen."""
         try:
-            host = self.host_of(target)
-        except (run.RunError, KeyError, TypeError):
-            return set()  # an incomplete entry is never offered
-        if not isinstance(host, str) or not host:
+            host, path = self.share_pin_location(target)
+            return known_hosts_fingerprints(path, host)
+        except (run.RunError, KeyError, TypeError, ValueError, OSError):
             return set()
-        path = self.access(target).get("known_hosts") or str(Path.home() / ".ssh/known_hosts")
-        return known_hosts_fingerprints(path, host)
 
     def pinned_keys(self, target):
-        """The host key fingerprints this machine has pinned for a server."""
         try:
-            return known_host_fingerprints(self.host_of(target), **self.access(target))
+            host, path = self.share_pin_location(target)
+            return known_host_fingerprints(host, known_hosts=path)
         except (run.RunError, KeyError, TypeError, OSError, ValueError, subprocess.SubprocessError):
             return set()
 
@@ -2423,6 +2433,8 @@ class Handler(BaseHTTPRequestHandler):
         self.send_html(page("Plan", body, session))
 
     def batch_page(self, session, batch_id):
+        from bridge.webui import batch_view
+        batch_view.get_view(self.app, session["user"], batch_id)
         batch = self.app.batches[batch_id]
         parts, plans = [], []
         for plan_id in batch["plans"]:
@@ -2469,6 +2481,10 @@ class Handler(BaseHTTPRequestHandler):
                 f'<label>Type into the server\'s terminal (for example the sudo password; it is not shown or stored): '
                 f'<input type="password" name="line" autocomplete="off"></label><button>Send</button></form>'
                 f'<p id="status"></p>')
+        if job.user == session["user"] and getattr(job, "finished", None) is None:
+            body += (f'<form method="post" action="/jobs/{esc(job.id)}/stop">{csrf(session)}'
+                     '<p>Stop closes the SSH connection. A remote installer may continue; '
+                     'check Report before retrying.</p><button>Stop run</button></form>')
         self.send_html(page("Run", body, session))
 
     def visible_job(self, session, job_id):
@@ -2546,10 +2562,21 @@ class Handler(BaseHTTPRequestHandler):
                     return self.redirect(f"/jobs/{job.id}")
             if len(parts) == 4 and parts[1] == "batches" and parts[2] in self.app.batches:
                 if parts[3] == "approve":
-                    self.app.approve_batch(user, parts[2], self.typed(form))
+                    from bridge.webui import batch_view
+                    batch_view.approve(self.app, user, parts[2], self.typed(form), form.get("reviewed") == "1")
                 elif parts[3] == "apply":
-                    self.app.apply_batch(user, parts[2])
+                    from bridge.webui import batch_view
+                    batch_view.apply(self.app, user, parts[2])
                 return self.redirect(f"/batches/{parts[2]}")
+            if len(parts) == 4 and parts[1] == "jobs" and parts[3] == "stop":
+                job = self.visible_job(session, parts[2])
+                if job is None:
+                    raise KeyError("No such run.")
+                if job.user != user:
+                    raise ApprovalError("Only the user who started this run can stop it.")
+                job.stop()
+                self.app.audit(user, "job_stop_requested", job=job.id, plan_id=job.plan_id, target=job.target)
+                return self.redirect(f"/jobs/{job.id}")
             if len(parts) == 4 and parts[1] == "jobs" and parts[3] == "input":
                 job = self.visible_job(session, parts[2])
                 if job is None:
@@ -2692,3 +2719,32 @@ def serve(app, host, port, certfile=None, keyfile=None, api_socket=None, api_gro
         pass
     finally:
         httpd.server_close()
+
+
+def serve_api_only(app, api_socket, api_group=None):
+    """Production Node bridge: Unix API only, no Python HTTP listener."""
+    if not api_socket:
+        raise ValueError("API-only mode requires --api-socket.")
+    from bridge.webui.api import open_socket
+    server = open_socket(app, api_socket, api_group)
+    stopped = threading.Event()
+
+    def sweep():
+        while not stopped.is_set():
+            try:
+                app.sweep_temporary(app.sessions.active_users())
+            except Exception:
+                import traceback
+                traceback.print_exc()
+            stopped.wait(60)
+
+    threading.Thread(target=sweep, daemon=True, name="dssa-temp-sweeper").start()
+    print(f"DSSA bridge {VERSION}, {'testing' if app.config.testing else 'release'}, Unix API only", flush=True)
+    try:
+        server.serve_forever()
+    except KeyboardInterrupt:
+        pass
+    finally:
+        stopped.set()
+        server.server_close()
+        app.shares.detach()
