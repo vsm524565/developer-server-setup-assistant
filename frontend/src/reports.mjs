@@ -16,6 +16,13 @@ function shareBody(me, id, panel) {
   const why=s.state==='expired' ? `The password link expired${s.expires ? ' on '+s.expires : ''}.` : s.reason;
   return html`<div class="secret-share"><p class="warn" role="status">${why}</p><p>${fallback}</p>${recovery(me,id,s,'Make a new password link')}</div>`;
 }
+// A panel installed without a published login: the install's owner can set its access up now.
+function setupBody(me, id, p) {
+  const intro = html`<p class="warn" role="status">The login for this panel was not set up when it was installed, so there is no URL, username or password link yet.</p>`;
+  if (!p.owner) return html`<div class="panel-access"><h3>${p.title}</h3>${intro}<p class="hint">Only the user who installed it can set up its access.</p></div>`;
+  if (!p.connections.length) return html`<div class="panel-access"><h3>${p.title}</h3>${intro}<p class="hint">To set it up, connect to this server again (Add server; "this setup only" is enough). Your connection is offered here once its host key is the one this panel was installed on.</p></div>`;
+  return html`<div class="panel-access"><h3>${p.title}</h3>${intro}<form method="post" action="/plans/${id}/access" class="inline">${csrfField(me)}<label>Through <select name="connection" required>${p.connections.map(c=>html`<option value="${c.id}">${c.label}</option>`)}</select></label> <button>Set up panel access</button></form><p class="hint">DSSA sets the panel's login with the panel's own tool, checks it, then shows the URL, username and an owner-only password link here. The password the installer chose stops working.</p></div>`;
+}
 export function reportBody(me,v) {
   const r=v.report;
   if(!r) return html``;
@@ -25,7 +32,8 @@ export function reportBody(me,v) {
   else {
     const table=r.rows.length ? html`<table><tr><th>Component</th><th>Outcome</th></tr>${r.rows.map(x=>html`<tr><td>${x.component}</td><td>${x.outcome}</td></tr>`)}</table>` : html`<p>No component results were saved.</p>`;
     const panels=r.panels.map(p=>html`<div class="panel-access"><h3>${p.title}</h3><dl class="meta"><div><dt>URL</dt><dd><code>${p.url}</code></dd></div><div><dt>Username</dt><dd><code>${p.username}</code></dd></div></dl><p>Verified on the server after install (${p.checked}).${p.missing_host ? ' Replace SERVER-ADDRESS with the address you connected to.' : ''} The password itself is never shown on this page.</p>${shareBody(me,v.plan_id,p)}</div>`);
-    body=html`<p>Status <b>${r.status}</b>${r.finished_at ? ' · finished '+r.finished_at : ''}. Read from this machine; the server was not contacted.</p>${table}${panels}`;
+    const setup=(r.setup||[]).map(p=>setupBody(me,v.plan_id,p));
+    body=html`<p>Status <b>${r.status}</b>${r.finished_at ? ' · finished '+r.finished_at : ''}. Read from this machine; the server was not contacted.</p>${table}${panels}${setup}`;
   }
   return html`<section class="saved-report"><h2>Saved run report</h2>${body}</section>`;
 }

@@ -1,12 +1,13 @@
-"""aaPanel access (docs/design/aapanel-vendor-interface.md): the gated
-aaPanel 8.0.8 adapter in aapanel_configure_access (bt 6, 5 and 28 over
-stdin), its read-back, its loopback readiness check, and secret absence.
+"""aaPanel access (docs/design/aapanel-vendor-interface.md): the aaPanel
+adapter in aapanel_configure_access (bt 6, 5 and 28 over stdin, wherever the
+vendor's bt tool is installed: no build or release pin since 2026-12-02),
+its read-back, its loopback readiness check, secret absence, and the
+owner's "Set up panel access" for an installed panel (runner_access).
 
 The vendor's bt CLI, its user database and the panel's loopback page are
 fixtures modelling the lab observations: each operation reads one stdin
 line; bt 5 prints the new password; a refusal can exit 0; the page answers
-only a browser User-Agent. Fixtures do not establish compatibility: the
-shipped list of verified builds is empty.
+only a browser User-Agent. Fixtures do not establish compatibility.
 """
 
 import hashlib
@@ -227,64 +228,54 @@ class AapanelAccessTests(PanelServer):
 
     # --- the gate -----------------------------------------------------------------
 
-    def test_an_unverified_build_never_runs_the_setter(self):
+    def test_without_the_vendor_tool_the_setter_never_runs(self):
+        (self.tools / "bt").unlink()  # aaPanel's bt command is not installed
         code, result, run = self.run_install(ops=None)
         self.assertEqual((code, result["outcome"]), (0, "installed"), run.stderr)
-        self.assertIn("access setup skipped: this OS and aaPanel build are not verified for DSSA", run.stderr)
-        self.assertEqual(self.state_text("bt_argv.txt"), "", "bt was not called")
+        self.assertIn("the panel's bt command was not found", run.stderr)
+        self.assertIn("access setup skipped because aaPanel's own tool is missing", run.stderr)
         self.assertFalse(self.dssa("aapanel-password").exists(), "no unused credential is created")
         self.assertFalse(self.dssa("aapanel-access.json").exists())
         self.assertEqual(self.state_text("loopback_calls.txt"), "")
 
-    def test_the_gate_needs_the_os_and_both_hashes(self):
+    def test_the_gate_needs_only_the_vendor_tool_not_a_release_or_file_hash(self):
+        """2026-12-02: aaPanel republished 8.0.8 with a new tools.py and the
+        earlier exact-hash pin refused a correct Ubuntu 24.04 install. The
+        tool's presence decides; every result is checked afterwards."""
         self.prepare_panel()
-        def gate(os_id, version, entry_os, entry_version, tools=TOOLS_PY, ops=OPS):
-            self.os(os_id, version)
-            line = f'{entry_os} {entry_version} {sha(FAKE_BT)} {sha(tools)} {ops}'
-            result = self.bash(f'_aapanel_verified_builds() {{ echo "{line}"; }}\n'
-                               '_aapanel_gate && printf "%s|%s\\n" "$AAPANEL_BT" "$AAPANEL_OPS"')
-            return result.returncode, result.stdout.strip()
-        code, out = gate("ubuntu", "24.04", "ubuntu", "24.04")
-        self.assertEqual((code, out), (0, f"{self.wrapper.resolve()}|5,6,28"), "the resolved absolute wrapper")
-        self.assertEqual(gate("almalinux", "10.3", "almalinux", "10.3")[0], 0, "the exact tested release")
-        for untested in ("10.2", "10.4", "10"):
-            self.assertEqual(gate("almalinux", untested, "almalinux", "10.3")[0], 1, f"untested {untested}")
-        self.assertEqual(gate("almalinux", "10.3", "almalinux", "10")[0], 1, "no major-version prefix match")
-        self.assertEqual(gate("ubuntu", "24.04.1", "ubuntu", "24.04")[0], 1, "no minor-suffix match")
-        self.assertEqual(gate("ubuntu", "22.04", "ubuntu", "24.04")[0], 1, "another OS version")
-        self.assertEqual(gate("debian", "24.04", "ubuntu", "24.04")[0], 1, "another OS")
-        self.assertEqual(gate("ubuntu", "24.04", "ubuntu", "24.04", tools="other")[0], 1, "a changed tools.py")
-        self.assertEqual(gate("ubuntu", "24.04", "ubuntu", "24.04", ops="8")[0], 1, "bt 8 alone enables nothing")
-        self.assertEqual(gate("ubuntu", "24.04", "ubuntu", "24.04", ops="5,8,28")[1].split("|")[1], "5,28")
 
-    def test_the_active_allowlist_admits_each_approved_release_only(self):
-        """The real allowlist (not a test line): each approved OS release
-        passes the gate with the verified hashes; neighbouring releases and
-        a changed tools.py do not."""
-        self.prepare_panel()
-        real_tools = "23aefe9cfd041305c5a3b9c7caf3641ffc7d7012b5216c309a64e2280fc2acc1"
-        real_bt = "b38f62e70ee7a2ae2c1e0cb902af9f5f92c191223bece0594bf848bdc500b50e"
+        def gate():
+            result = self.bash('_aapanel_gate && printf "%s|%s\\n" "$AAPANEL_BT" "$AAPANEL_OPS"')
+            return result.returncode, result.stdout.strip(), result.stderr
 
-        def gate(os_id, version, tools=real_tools):
-            self.os(os_id, version)
-            # Stand-in hashes for the fake wrapper and tools.py: only sha256sum is replaced.
-            result = self.bash(f'sha256sum() {{ case "$1" in --) shift;; esac; case "$1" in *tools.py) '
-                               f'echo "{tools}  $1";; *) echo "{real_bt}  $1";; esac; }}\n'
-                               '_aapanel_gate && printf "%s\\n" "$AAPANEL_OPS"')
-            return result.returncode, result.stdout.strip()
-
-        for os_id, version in (("ubuntu", "24.04"), ("almalinux", "10.3"), ("ubuntu", "22.04"),
-                               ("ubuntu", "26.04"), ("debian", "13"), ("rocky", "10.2")):
+        for os_id, version in (("ubuntu", "24.04"), ("debian", "13"), ("almalinux", "10.3"), ("rocky", "10.2"),
+                               ("ubuntu", "22.04"), ("almalinux", "10.4")):
             with self.subTest(os=os_id, version=version):
-                self.assertEqual(gate(os_id, version), (0, "5,6,28"))
-        for os_id, version in (("ubuntu", "20.04"), ("ubuntu", "25.04"), ("debian", "12"), ("debian", "13.1"),
-                               ("rocky", "10.3"), ("rocky", "9.6"), ("almalinux", "10.2"), ("centos", "10")):
-            with self.subTest(untested=f"{os_id} {version}"):
-                self.assertEqual(gate(os_id, version)[0], 1)
-        self.assertEqual(gate("debian", "13", tools="0" * 64)[0], 1, "a changed tools.py")
+                self.os(os_id, version)
+                self.assertEqual(gate()[:2], (0, f"{self.wrapper.resolve()}|5,6,28"), "the resolved absolute wrapper")
+        self.panel("tools.py").write_text(TOOLS_PY + "\n# republished by the vendor\n")
+        self.assertEqual(gate()[0], 0, "a changed tools.py is accepted")
+        self.panel("tools.py").unlink()
+        code, _, err = gate()
+        self.assertEqual(code, 1)
+        self.assertIn("tools.py was not found", err)
+
+    def test_a_republished_build_gets_its_login_set_verified_and_published(self):
+        """The ultahost-server1 case: Ubuntu 24.04, aaPanel 8.0.8 with a
+        different tools.py than the lab's. Access is set and checked."""
+        tools = TOOLS_PY + "\n# 2026-12-02 republished tools.py\n"
+        self.assertIn(shlex.quote(TOOLS_PY), INSTALLER)
+        self.write("installers.json", {self.url: INSTALLER.replace(shlex.quote(TOOLS_PY), shlex.quote(tools))})
+        code, result, run = self.run_install()
+        self.assertEqual(self.panel("tools.py").read_text(), tools, "the vendor's file differs from the lab's")
+        self.assertEqual((code, result["outcome"]), (0, "installed"), run.stderr)
+        self.assertTrue(self.record()["published"], run.stderr)
+        self.assertRegex(self.password(), r"^[A-Za-z0-9]{24}$")
+        self.assertNotIn("access setup skipped", run.stderr)
 
     def test_a_gate_miss_clears_stale_published_details(self):
         self.reset_storage()
+        (self.tools / "bt").unlink()
         self.dssa("aapanel-access.json").write_text('{"published": true, "access": {"port": 8083}}')
         result = self.bash("aapanel_configure_access")
         self.assertEqual(result.returncode, 0, result.stderr)
@@ -294,6 +285,7 @@ class AapanelAccessTests(PanelServer):
 
     def test_a_gate_miss_refuses_when_the_stale_record_cannot_be_cleared(self):
         self.reset_storage()
+        (self.tools / "bt").unlink()
         self.dssa("aapanel-access.json").mkdir()
         result = self.bash("aapanel_configure_access")
         self.assertEqual(result.returncode, 1)
@@ -720,15 +712,97 @@ adopt_component {PLAN_A} apt {definition} apt-vendor-installer || exit 81""")
         self.dssa("aapanel-access.json").symlink_to(target)
         self.assertNotIn("access", self.attach(installed)[0], "a symlinked record is ignored")
 
-    def test_exactly_the_six_approved_entries_are_active_and_8083_is_not_claimed(self):
-        result = self.bash("_aapanel_verified_builds")
-        self.assertEqual(result.returncode, 0)
-        builds = ("ubuntu 24.04", "almalinux 10.3", "ubuntu 22.04", "ubuntu 26.04", "debian 13", "rocky 10.2")
-        self.assertEqual(result.stdout.splitlines(), [f"{b} b38f62e70ee7a2ae2c1e0cb902af9f5f92c191223bece0594bf848bdc500b50e 23aefe9cfd041305c5a3b9c7caf3641ffc7d7012b5216c309a64e2280fc2acc1 5,6,28" for b in builds],
-                         "one aaPanel 8.0.8 hash pair; bt 8 never enabled")
+    def test_bt_8_is_never_used_and_8083_is_not_claimed(self):
+        result = self.bash('printf "%s\\n" "$DSSA_AAPANEL_OPS"')
+        self.assertEqual(result.stdout.strip(), "5,6,28", "bt 8 (port and vendor firewall changes) is never run")
         for variant in load("aapanel")["variants"]:
             self.assertNotIn(8083, variant["conflicts"]["tcp_ports"])
 
+    # --- "Set up panel access" for an installed panel (runner_access) ------------
+
+    RUNNER = Path(__file__).resolve().parents[2] / "backend/linux/engine/runner.sh"
+
+    def installed_run(self, results=None):
+        state = self.root / "var/lib/dssa"
+        for folder, mode in ((state, 0o711), (state / "runs", 0o700), (state / "runs" / PLAN_A, 0o700)):
+            folder.mkdir(parents=True, exist_ok=True)
+            folder.chmod(mode)
+        results = results if results is not None else [{"component": "aapanel", "outcome": "installed"},
+                                                       {"component": "swap", "outcome": "verified"}]
+        (state / "runs" / PLAN_A / "summary.json").write_text(json.dumps({"status": "completed", "results": results}))
+        return state / "runs" / PLAN_A / "summary.json"
+
+    def public_key(self):
+        from cryptography.hazmat.primitives import serialization
+        from cryptography.hazmat.primitives.asymmetric import rsa
+        self.share_key = rsa.generate_private_key(public_exponent=65537, key_size=3072)
+        return self.share_key.public_key().public_bytes(serialization.Encoding.PEM,
+                                                        serialization.PublicFormat.SubjectPublicKeyInfo).decode()
+
+    def access_run(self, pub=""):
+        stubs = "dssa_require_commands() { return 0; }\n"
+        return self.bash(f"{self.gate(deadline=1)}\nsource {shlex.quote(str(self.RUNNER))}\n{stubs}"
+                         f"runner_access {PLAN_A} {shlex.quote(pub)}")
+
+    def emitted(self, stdout):
+        import base64
+        import re
+        return {name: base64.b64decode(data) for name, data in re.findall(r"(?m)^DSSA_FILE (\S+) (\S+)$", stdout)}
+
+    def opened(self, blob):
+        from cryptography.hazmat.primitives import hashes
+        from cryptography.hazmat.primitives.asymmetric import padding
+        return self.share_key.decrypt(blob, padding.OAEP(mgf=padding.MGF1(hashes.SHA256()),
+                                                         algorithm=hashes.SHA256(), label=None)).decode()
+
+    def test_access_setup_on_an_installed_panel_publishes_the_login_and_seals_the_password(self):
+        self.reset_storage()
+        summary = self.installed_run()
+        result = self.access_run(self.public_key())
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertIn("DSSA_EXIT 0", result.stdout)
+        files = self.emitted(result.stdout)
+        self.assertEqual(sorted(files), ["panel-secret.enc", "summary.json"])
+        report = json.loads(files["summary.json"])
+        aapanel = next(r for r in report["results"] if r["component"] == "aapanel")
+        self.assertEqual(aapanel["access"], {"scheme": "https", "port": 19025, "path": "/aapanel", "username": "aapanel"})
+        self.assertEqual(json.loads(summary.read_text()), report, "the server's own report is updated too")
+        self.assertEqual(self.opened(files["panel-secret.enc"]), self.password())
+        self.assertNotIn(self.password(), result.stdout + result.stderr)
+        self.assertEqual(self.dssa("aapanel-password").stat().st_mode & 0o777, 0o600)
+
+    def test_access_setup_reuses_a_stored_password_never_rotates_it(self):
+        self.reset_storage()
+        stored = "Ab12Cd34Ef56Gh78Ij90Kl12"
+        self.dssa("aapanel-password").write_text(stored + "\n")
+        self.dssa("aapanel-password").chmod(0o600)
+        self.installed_run()
+        result = self.access_run(self.public_key())
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(self.dssa("aapanel-password").read_text(), stored + "\n")
+        self.assertEqual(self.opened(self.emitted(result.stdout)["panel-secret.enc"]), stored)
+
+    def test_access_setup_refuses_a_run_without_an_installed_panel(self):
+        self.reset_storage()
+        for results in ([{"component": "swap", "outcome": "verified"}],
+                        [{"component": "aapanel", "outcome": "failed_rolled_back"}]):
+            with self.subTest(results=results):
+                self.installed_run(results)
+                result = self.access_run()
+                self.assertIn("DSSA_EXIT 2", result.stdout)
+                self.assertIn("installed no panel", result.stderr)
+                self.assertEqual(self.state_text("bt_argv.txt"), "", "nothing was changed")
+
+    def test_access_setup_that_cannot_be_verified_publishes_nothing(self):
+        self.reset_storage()
+        summary = self.installed_run()
+        before = summary.read_text()
+        self.loopback({"code": 404, "body": "not the panel"})
+        result = self.access_run(self.public_key())
+        self.assertIn("DSSA_EXIT 3", result.stdout)
+        self.assertIn("could not be set up and verified", result.stderr)
+        self.assertEqual(self.emitted(result.stdout), {}, "no report change and no password link")
+        self.assertEqual(summary.read_text(), before)
 
 if __name__ == "__main__":
     unittest.main()

@@ -202,6 +202,59 @@ runner_share() {
     return 3
 }
 
+# Usage: runner_access PLAN_ID PUBLIC_KEY_PEM
+# The owner's "Set up panel access" for a panel this plan installed whose
+# access step did not run (or did not finish): run the panel's own access
+# step on the installed panel, record the verified login in this run's
+# summary and, with a public key, seal the panel password for the owner's
+# Secret Share link. A stored DSSA password is reused, never rotated.
+runner_access() {
+    local plan_id="$1" pub="$2" run panel access tmp rc=0
+    _tx_require_privilege || return 2
+    _tx_valid_plan_id "$plan_id" || return 2
+    dssa_require_commands report && _tx_check_state_dir || { printf 'DSSA_EXIT 2\n'; return 2; }
+    run="$(_runner_dir "$plan_id")"
+    if [[ ! -f "$run/summary.json" || -L "$run/summary.json" ]]; then
+        echo "ERROR: This plan has no finished run on this server; nothing was changed." >&2
+        printf 'DSSA_EXIT 2\n'; return 2
+    fi
+    panel="$(jq -r 'first(.results[]? | select((.component == "aapanel" or .component == "cyberpanel")
+                                               and .outcome == "installed") | .component) // empty' \
+                 "$run/summary.json" 2>/dev/null)"
+    if [[ -z "$panel" ]] || ! declare -F "${panel}_configure_access" >/dev/null; then
+        echo "ERROR: This run installed no panel whose access DSSA sets up; nothing was changed." >&2
+        printf 'DSSA_EXIT 2\n'; return 2
+    fi
+    echo "Setting up $panel access on the installed panel." >&2
+    "${panel}_configure_access" || rc=$?
+    access="$("${panel}_published_access")"
+    if [[ -z "$access" ]]; then
+        echo "ERROR: $panel access could not be set up and verified (see above); no login was published." >&2
+        printf 'DSSA_EXIT 3\n'; return 3
+    fi
+    tmp="$(umask 077 && mktemp -- "$run/.summary.XXXXXX")" || { printf 'DSSA_EXIT 2\n'; return 2; }
+    if jq --arg p "$panel" --argjson a "$access" \
+           '.results |= map(if .component == $p and .outcome == "installed" then . + {access: $a} else . end)' \
+           "$run/summary.json" > "$tmp" && mv -f -T -- "$tmp" "$run/summary.json"; then
+        echo "$panel: the verified login was added to this run's report" >&2
+    else
+        rm -f -- "$tmp"
+        echo "ERROR: The run report could not be updated; the panel login is set on the server." >&2
+        printf 'DSSA_EXIT 2\n'; return 2
+    fi
+    _runner_emit summary.json "$run/summary.json"
+    if [[ -n "$pub" ]]; then
+        rm -f -- "$(_runner_envelope "$plan_id")"
+        _runner_seal "$plan_id" "$panel" "$pub"
+        _runner_emit panel-secret.enc "$(_runner_envelope "$plan_id")"
+        rm -f -- "$(_runner_envelope "$plan_id")"
+    fi
+    (( rc == 0 )) || echo "$panel: the access step reported a problem (see above), but the published login was verified" >&2
+    printf 'DSSA_STATUS finished\n'
+    printf 'DSSA_EXIT 0\n'
+    return 0
+}
+
 # Usage: runner_report PLAN_ID
 runner_report() {
     local plan_id="$1" run tx status

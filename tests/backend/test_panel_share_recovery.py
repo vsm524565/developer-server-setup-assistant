@@ -393,3 +393,90 @@ class PinnedKeyReaderTests(RecoveryBase):
                 self.app.start_reshare("alice", PID, f"temp:{NEW_TAG}")
         self.assertEqual(self.stored()["state"], "failed", "nothing renewed")
         self.assertEqual(self.app.actions, {})
+
+
+class AccessSetupTests(RecoveryBase):
+    """The install owner's "Set up panel access" for a panel whose access
+    step did not run (2026-12-02: a correct Ubuntu 24.04 install stopped at
+    the old build pin, so its report had no login and no password link)."""
+
+    def setUp(self):
+        super().setUp()
+        self.record(state="failed", reason="not_delivered")
+        self.save([{"component": "aapanel", "outcome": "installed"}, {"component": "swap", "outcome": "verified"}])
+
+    def save(self, results):
+        from bridge.components import run
+        folder = run.runs_dir() / PID
+        folder.mkdir(parents=True, exist_ok=True)
+        (folder / "summary.json").write_text(json.dumps({"status": "completed", "results": results}))
+
+    def test_the_owner_sets_up_access_through_a_chosen_connection(self):
+        before = dict(self.app.plan_owners[PID])
+        job = self.app.start_access("alice", PID, f"temp:{NEW_TAG}")
+        self.assertEqual((job.kind, job.argv[2:]), ("access", ["access", "tmp9", PID, KEY]))
+        self.assertTrue(Path(job.env["DSSA_SHARE_PUBKEY_FILE"]).is_file())
+        self.assertEqual(self.app.plan_owners[PID], before, "the plan is not rebound")
+        self.assertEqual((self.stored()["state"], self.stored()["generation"]), ("pending", 2))
+        self.assertEqual(self.app.actions, {})
+        self.assertEqual(self.app._claim_active("tmp9", NEW_TAG, "alice")[0], "busy", "held while it runs")
+        self.assertFalse(self.app.may_see_job("bob", job), "an access run is only its starter's")
+        audit = [json.loads(line) for line in self.config.audit.read_text().splitlines()]
+        self.assertEqual([a["panel"] for a in audit if a.get("action") == "panel_access_setup"], ["aapanel"])
+
+    def test_without_a_share_record_the_approver_is_the_owner(self):
+        import shutil
+        shutil.rmtree(self.app.shares.root / PID)
+        with mock.patch("bridge.webui.app.approver", return_value="alice"):
+            job = self.app.start_access("alice", PID, f"temp:{NEW_TAG}")
+            with self.assertRaisesRegex(Exception, "Only the user who installed the panel"):
+                self.app.start_access("bob", PID, f"temp:{NEW_TAG}")
+        self.assertEqual((self.stored()["owner"], self.stored()["state"], self.stored()["panel"]),
+                         ("alice", "pending", "aapanel"))
+        self.assertEqual(job.kind, "access")
+
+    def test_others_and_runs_without_a_waiting_panel_are_refused(self):
+        with self.assertRaisesRegex(Exception, "Only the user who installed the panel"):
+            self.app.start_access("bob", PID, f"temp:{NEW_TAG}")
+        self.save([{"component": "aapanel", "outcome": "installed",
+                    "access": {"scheme": "https", "port": 19025, "path": "/aapanel", "username": "aapanel"}}])
+        with self.assertRaisesRegex(Exception, "no installed panel waiting"):
+            self.app.start_access("alice", PID, f"temp:{NEW_TAG}")
+        self.assertEqual(self.app.jobs.started, [])
+
+    def test_wrong_key_or_expired_connection_starts_nothing(self):
+        self.pins["tmp9"] = {"SHA256:someone-else"}
+        with self.assertRaisesRegex(Exception, "Choose one of your current connections"):
+            self.app.start_access("alice", PID, f"temp:{NEW_TAG}")
+        self.pins["tmp9"] = {KEY}
+        self.app.temporary["tmp9"] = {**self.meta("tmp9", "alice", NEW_TAG), "expires": time.time() + 30}
+        with self.assertRaisesRegex(Exception, "Choose one of your current connections"):
+            self.app.start_access("alice", PID, f"temp:{NEW_TAG}")
+        self.assertEqual((self.app.jobs.started, self.stored()["state"]), ([], "failed"))
+
+    def test_a_run_that_cannot_start_leaves_no_key(self):
+        self.app.jobs.fail = JobStartError("exec failed", launched=False)
+        with self.assertRaises(Exception):
+            self.app.start_access("alice", PID, f"temp:{NEW_TAG}")
+        record = self.stored()
+        self.assertEqual((record["state"], record["reason"]), ("failed", "not_started"))
+        self.assertEqual(self.keys_left(), [])
+        self.assertEqual(self.app.actions, {})
+
+    def test_the_report_offers_the_setup_to_the_owner_only(self):
+        from bridge.webui import report_view
+        view = report_view.get_view(self.app, "alice", PID)
+        self.assertEqual(view["report"]["panels"], [], "no login is shown before it is set up")
+        (setup,) = view["report"]["setup"]
+        self.assertEqual((setup["component"], setup["owner"]), ("aapanel", True))
+        self.assertEqual([c["id"] for c in setup["connections"]], [f"temp:{NEW_TAG}"])
+        self.app.plan_owners[PID] = {"owner": None, "connection": None, "target": "tmp1"}  # a shared plan
+        with mock.patch.object(App, "may_see", return_value=True):
+            (other,) = report_view.get_view(self.app, "bob", PID)["report"]["setup"]
+        self.assertEqual((other["owner"], other["connections"]), (False, []))
+        self.app.plan_owners[PID] = {"owner": "alice", "connection": OLD_TAG, "target": "tmp1"}
+        self.save([{"component": "aapanel", "outcome": "installed",
+                    "access": {"scheme": "https", "port": 19025, "path": "/aapanel", "username": "aapanel"}}])
+        view = report_view.get_view(self.app, "alice", PID)
+        self.assertEqual(view["report"]["setup"], [])
+        self.assertEqual(len(view["report"]["panels"]), 1, "once set up, the login and link are shown")

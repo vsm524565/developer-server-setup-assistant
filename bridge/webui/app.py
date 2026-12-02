@@ -1471,10 +1471,103 @@ class App:
                 else:
                     self.actions.pop(target, None)
 
+    def install_owner(self, plan_id):
+        """Who installed a plan's panel: its share record's owner, else the
+        user who approved the plan (the only one allowed to apply it)."""
+        return self.shares.owner_of(plan_id) or approver(plan_id)
+
+    def panel_awaiting_access(self, plan_id, plan):
+        """The panel this plan's saved run installed without a published,
+        verified login (its access step did not run or did not finish), or
+        None. Read from this machine only."""
+        saved = run.runs_dir() / plan_id / "summary.json"
+        if saved.is_symlink() or not saved.is_file():
+            return None
+        try:
+            data = json.loads(saved.read_bytes()[:SAVED_SUMMARY_LIMIT + 1])
+        except (OSError, ValueError, RecursionError):
+            return None
+        known = {s.get("component") for s in plan.get("steps", []) if isinstance(s, dict)}
+        for entry in data.get("results", []) if isinstance(data, dict) else []:
+            if (isinstance(entry, dict) and entry.get("component") in PANEL_ACCESS
+                    and entry["component"] in known and entry.get("outcome") == "installed"
+                    and not isinstance(entry.get("access"), dict)):
+                return entry["component"]
+        return None
+
+    def start_access(self, user, plan_id, connection):
+        """The install owner's "Set up panel access": run the panel's access
+        step on the panel this plan installed (login set through the vendor's
+        tool and verified), record the login in the run report and make the
+        owner's password link, through a connection chosen now. Same owner,
+        connection and hold rules as a new password link."""
+
+        if not secret_share.PLAN_ID_RE.fullmatch(plan_id):
+            raise ValueError("Invalid plan ID.")
+        if self.install_owner(plan_id) != user:
+            raise ApprovalError("Only the user who installed the panel can set up its access.")
+        _, plan, _ = run.load_plan(plan_id)
+        panel = self.panel_awaiting_access(plan_id, plan)
+        if panel is None:
+            raise ApprovalError("This plan's report has no installed panel waiting for its access to be set up.")
+        choice = next((c for c in self.share_connections(user, plan) if c["id"] == connection), None)
+        if choice is None:
+            raise ApprovalError("Choose one of your current connections to this server.")
+        target, key = choice["target"], plan["target"]["host_key_sha256"]
+        with self.lock:
+            self.verify_share_connection(user, plan, choice)
+            self.actions[target] = self.actions.get(target, 0) + 1  # held: access cannot end
+        keyed = False
+        try:
+            try:
+                public = self.shares.begin_access(plan_id, user, choice["tag"], target, panel,
+                                                  self.shares.still_available)
+            except ValueError as error:
+                raise ApprovalError(str(error)) from None
+            keyed = True
+            env = dict(self.env(target), DSSA_SHARE_PUBKEY_FILE=str(public))
+            with self.lock:
+                job = None
+                try:
+                    self.verify_share_connection(user, plan, choice)  # again, right before the run
+                    job = Job("access", ["bash", str(run.RUN_SCRIPT), "access", target, plan_id, key], env,
+                              plan_id, target, user,
+                              lambda job: self.start_share(user, plan_id, target, job))
+                    self.audit(user, "panel_access_setup", plan_id=plan_id, target=target, job=job.id,
+                               panel=panel, **({"connection": choice["tag"]} if choice["tag"] else {}))
+                except ApprovalError:
+                    self.shares.retire(plan_id, "not_started")
+                    raise
+                except Exception as error:
+                    self.shares.retire(plan_id, "not_started")
+                    raise self.start_failed(user, "access", plan_id, target, job and job.id, error, None,
+                                            False, "preparing the run") from None
+                try:
+                    return self.jobs.start(job)  # the running job holds the connection from here
+                except JobStartError as error:
+                    self.shares.retire(plan_id, "not_started")
+                    raise self.start_failed(user, "access", plan_id, target, job.id, error, None,
+                                            error.launched, "starting the run", error.stopped) from None
+        except BaseException:
+            if keyed:
+                try:
+                    self.shares.retire(plan_id, "not_started")
+                except Exception:
+                    pass
+            raise
+        finally:
+            with self.lock:
+                left = self.actions.get(target, 1) - 1
+                if left:
+                    self.actions[target] = left
+                else:
+                    self.actions.pop(target, None)
+
     def may_see_job(self, user, job):
         """A run's visibility, as may_see, except that a password-link run
-        (kind "share") is only its starter's, even on a saved server."""
-        if getattr(job, "kind", None) == "share" and job.user != user:
+        (kind "share") or panel-access run (kind "access") is only its
+        starter's, even on a saved server."""
+        if getattr(job, "kind", None) in ("share", "access") and job.user != user:
             return False
         return self.may_see(user, job.target, job.plan_id, job.user)
 

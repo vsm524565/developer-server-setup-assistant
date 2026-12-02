@@ -13,6 +13,8 @@
 #   apply TARGET PLAN_FILE PLAN_SHA256        run an approved plan (sudo on the target)
 #   report TARGET PLAN_ID HOST_KEY            fetch the result of an earlier run (sudo)
 #   resume-rollback TARGET PLAN_ID HOST_KEY   roll back an interrupted run (sudo)
+#   access TARGET PLAN_ID HOST_KEY            set up an installed panel's access (login and
+#                                             password link) when the install did not (sudo)
 #   share TARGET PLAN_ID HOST_KEY             seal a finished run's panel password again
 #                                             for the owner's new Secret Share link
 #                                             (DSSA_SHARE_PUBKEY_FILE; sudo; never changes it)
@@ -462,6 +464,27 @@ share_public_key() {
     printf '%s\n' "$key"
 }
 
+cmd_access() {
+    # The owner's "Set up panel access" for a panel a finished run installed.
+    [[ $# -eq 3 ]] || usage
+    local plan_id="$2" key="$3" pub rc=0
+    resolve_target "$1"
+    [[ "$plan_id" =~ $PLAN_ID_RE && "$key" =~ $HOST_KEY_RE ]] || die 2 "Invalid plan ID or host key."
+    pub="$(share_public_key)" || exit 2
+    pin_host_key "$key"
+    {
+        engine_bundle
+        printf 'DSSA_PLAN_ID=%q\n' "$plan_id"
+        printf 'DSSA_SHARE_PUBKEY=%q\n' "$pub"
+        printf '%s\n' 'rm -f -- "$0"' 'runner_access "$DSSA_PLAN_ID" "$DSSA_SHARE_PUBKEY"'
+    } > "$WORK/access-bundle.sh"
+    bash -n "$WORK/access-bundle.sh" || die 2 "Generated bundle failed a syntax check."
+    audit run.access started 0 "$(jq -cn --arg p "$plan_id" '{plan_id: $p}')" ||
+        die 3 "Audit recording failed. Nothing was run."
+    run_as_root "$WORK/access-bundle.sh" access "$plan_id" || rc=$?
+    exit "$rc"
+}
+
 cmd_share() {
     # An owner's new Secret Share link for a finished run's panel password:
     # read and sealed on the server, never changed there.
@@ -520,5 +543,6 @@ case "$command" in
     report) cmd_remote_simple report "$@" ;;
     resume-rollback) cmd_remote_simple resume "$@" ;;
     share) cmd_share "$@" ;;
+    access) cmd_access "$@" ;;
     *) usage ;;
 esac

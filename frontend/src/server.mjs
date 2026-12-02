@@ -22,7 +22,7 @@ const STATIC_TYPES = { "style.css": "text/css; charset=utf-8", "app.js": "text/j
 const TARGET_RE = /^[a-z0-9][a-z0-9_-]{0,63}$/;
 const PLAN_ID_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/;
 const JOB_ID_RE = /^[0-9a-f]{16}$/;
-const PLAN_ACTIONS = new Set(["approve", "apply", "report", "resume", "share"]);
+const PLAN_ACTIONS = new Set(["approve", "apply", "report", "resume", "share", "access"]);
 
 // Native plan/run routes; unknown paths are rejected by the frontend.
 function runScreen(method, parts) {
@@ -359,7 +359,7 @@ export function createFrontend(config) {
         return redirect(res, `/plans/${id}`);
       }
       if (kind === "plans") {
-        const body = action === "share" ? { connection: fields.get("connection") || "" } : {};
+        const body = action === "share" || action === "access" ? { connection: fields.get("connection") || "" } : {};
         const answer = await call("POST", `/api/plans/${id}/${action}`, { token, csrf, body });
         return redirect(res, `/jobs/${encodeURIComponent(answer.job_id)}`);
       }

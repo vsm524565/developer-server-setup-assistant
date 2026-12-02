@@ -37,7 +37,7 @@ def _share(app, user, plan_id, plan):
 def _report(app, user, plan_id, plan, host):
     from bridge.webui import app as webapp
     saved = run.runs_dir() / plan_id / 'summary.json'
-    result = dict(state='missing', rows=[], panels=[])
+    result = dict(state='missing', rows=[], panels=[], setup=[])
     if saved.is_symlink() or not saved.is_file():
         return result
     result['state'] = 'unreadable'
@@ -63,6 +63,14 @@ def _report(app, user, plan_id, plan, host):
         component, outcome = entry['component'], entry.get('outcome')
         result['rows'].append(dict(component=component, outcome=outcome if isinstance(outcome, str) and outcome in webapp.SAVED_OUTCOMES else 'unrecognised'))
         spec, access = webapp.PANEL_ACCESS.get(component), entry.get('access')
+        if spec is not None and outcome == 'installed' and not isinstance(access, dict):
+            # Installed, but its login was never published: the install's
+            # owner may set it up now (connections only computed for them).
+            owner = app.install_owner(plan_id) == user
+            result['setup'].append(dict(component=component, title=spec['title'], owner=owner,
+                                        connections=[dict(id=c['id'], label=c['label'])
+                                                     for c in app.share_connections(user, plan)] if owner else []))
+            continue
         if spec is None or outcome != 'installed' or not isinstance(access, dict):
             continue
         port = access.get('port')

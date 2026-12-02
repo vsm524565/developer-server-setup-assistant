@@ -326,6 +326,12 @@ class ApiHandler(BaseHTTPRequestHandler):
             if not isinstance(connection, str):
                 raise ApiError(HTTPStatus.BAD_REQUEST, "bad_request", "connection must be text.")
             return {"job_id": self.app.start_reshare(user, plan_id, connection).id}
+        if action == "access":
+            # The install owner's "Set up panel access" through a chosen connection.
+            connection = body.get("connection", "")
+            if not isinstance(connection, str):
+                raise ApiError(HTTPStatus.BAD_REQUEST, "bad_request", "connection must be text.")
+            return {"job_id": self.app.start_access(user, plan_id, connection).id}
         raise ApiError(HTTPStatus.NOT_FOUND, "not_found", "No such API call.")
 
     def job_call(self, method, user, job_id, action, body):

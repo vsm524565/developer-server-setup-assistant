@@ -100,6 +100,7 @@ const bridge = http.createServer((req, res) => {
     if (req.url === `/api/plans/${PLAN}/apply`) return json(400, { error: "refused", message: "Apply refused: <expired>.", issues: [] });
     if (req.url === `/api/plans/${PLAN}/report`) return json(200, { job_id: "00112233aabbccdd" });
     if (req.url === `/api/plans/${PLAN}/share`) { state.shareBody=value;return json(200, { job_id: "00112233aabbccdd" }); }
+    if (req.url === `/api/plans/${PLAN}/access`) { state.accessBody=value;return json(200, { job_id: "00112233aabbccdd" }); }
     if (req.url === "/api/jobs/00112233aabbccdd") return json(200, { id: "00112233aabbccdd", kind: "apply", plan_id: PLAN, target: "web1", user: "alice", can_stop:true });
     if (req.url.startsWith("/api/jobs/00112233aabbccdd/poll")) return json(200, { offset: 3, text: "<a>", running: true, exit_code: null, seen: req.url });
     if (req.url === "/api/jobs/00112233aabbccdd/stop") {state.stopRequested=true;return json(200,{stop_requested:true});}
@@ -420,6 +421,9 @@ test("plan page: the bridge decides, the frontend renders escaped controls", asy
   p = await post(`/plans/${PLAN}/share`, { csrf, connection:"saved:web1" }, cookie);
   assert.deepEqual(state.shareBody,{connection:"saved:web1"});
   assert.equal(p.headers.get("location"), "/jobs/00112233aabbccdd", "the owner's new password link");
+  p = await post(`/plans/${PLAN}/access`, { csrf, connection:"temp:abc" }, cookie);
+  assert.equal(p.headers.get("location"), "/jobs/00112233aabbccdd", "the owner's panel access setup");
+  assert.deepEqual(state.accessBody, { connection: "temp:abc" });
   state.plan = PLAN_VIEW;
   assert.equal((await get("/plans/not-a-plan", cookie)).headers.get("x-dssa-served-by"), "frontend");
 });

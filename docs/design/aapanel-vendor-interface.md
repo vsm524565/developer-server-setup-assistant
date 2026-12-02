@@ -91,6 +91,19 @@ output.
 - **Unverified:** on alma10, the loopback response of the original entrance
   was not checked with a browser User-Agent.
 
+## Build pinning removed (2026-12-02)
+
+The access step no longer requires an allowlisted OS release and exact
+`bt`/`tools.py` hashes. aaPanel republished 8.0.8 with a different
+`tools.py` (same `init.sh`, same operations 5, 6 and 28) and the pin refused
+a correct Ubuntu 24.04 install, so no password link was made. Now the access
+step runs wherever a supported variant installed aaPanel and the vendor's
+`bt` and `tools.py` exist; it still sets the login only through bt 6, 5 and
+28 (never bt 8), reads every field back, checks the HTTPS login page, and
+publishes the login and password link only when every result is right. The
+OS scope is decided by the definition's supported variants. The allowlist
+text below is history.
+
 ## Adapter contract (aaPanel 8.0.8, operations 5, 6 and 28)
 
 `aapanel_configure_access` in `backend/linux/engine/hooks/components.sh`:

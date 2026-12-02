@@ -478,6 +478,25 @@ class ShareStore:
         as still working, so no second link is made by mistake."""
         return self.remote_state(record) in ("available", None)
 
+    def owner_of(self, plan_id):
+        """The recorded owner of a plan's share, or None (no record)."""
+        try:
+            record = self._load(plan_id)
+        except ValueError:
+            return None
+        owner = record.get("owner") if isinstance(record, dict) else None
+        return owner if isinstance(owner, str) else None
+
+    def begin_access(self, plan_id, owner, connection, target, panel, still_available=None):
+        """The key for an owner's "Set up panel access" run: a first share
+        for the plan, or a new generation of a failed or expired one."""
+        if self._load(plan_id) is None:
+            public = self.prepare(plan_id, owner, connection, target, panel)
+            if public is None:
+                raise ValueError("The password link could not be prepared; try again.")
+            return public
+        return self.renew(plan_id, owner, connection, still_available)
+
     def for_owner(self, plan_id, user):
         """The record for its recorded owner only (offline), else None."""
 

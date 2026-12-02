@@ -75,6 +75,22 @@ or being made). The recorded owner can make a new link:
 - a share run is only its starter's: lists, its page, polling and terminal
   input, in the Python pages and the API.
 
+## Set up panel access (2026-12-02)
+
+A panel this plan installed whose access step did not run or did not finish
+(its report has no login) shows **Set up panel access** to the install's
+owner: the share record's owner, else the plan's approver. Through a
+connection the owner chooses now (same rules as a new password link: the
+owner's, valid, the plan's pinned host key, re-checked right before the
+run, held until it ends), `dssa-run.sh access` runs `runner_access` on the
+server: the panel's own access step (aaPanel bt 6/5/28 or CyberPanel's
+adminPass and sign-in), then the verified login is added to that run's
+report on the server and here, and the password is sealed for a new
+owner-only link (24 hours, 10 reveals). A DSSA password already stored on
+the server is reused; otherwise DSSA sets its own and the installer's
+default password stops working. Nothing is published unless the result is
+verified. The access run is only its starter's to see.
+
 ## Restarts and several controllers
 
 Records change under a per-plan file lock as well as the process's lock.

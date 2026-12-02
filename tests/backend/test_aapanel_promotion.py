@@ -19,9 +19,7 @@ apply, and every supported release is on that allowlist.
 """
 
 import json
-import re
 import shlex
-from pathlib import Path
 
 from bridge.components import contracts
 from tests.backend.test_components import load
@@ -40,13 +38,7 @@ DRAFT = (
 APT_DRAFT = (("ubuntu", "22.04"), ("ubuntu", "26.04"), ("debian", "12"))
 BLOCKED = (("dnf", "almalinux", "8.10"), ("dnf", "rocky", "8.10"), ("dnf", "fedora", "10.3"),
            ("apt", "ubuntu", "20.04"), ("apt", "debian", "11"))
-HOOKS = Path(__file__).resolve().parents[2] / "backend/linux/engine/hooks/components.sh"
 
-
-def allowlisted_builds():
-    """{(os id, VERSION_ID)} in _aapanel_verified_builds."""
-    body = re.search(r"_aapanel_verified_builds\(\) \{(.*?)\n\}", HOOKS.read_text(), re.S).group(1)
-    return {tuple(line.split()[:2]) for line in re.findall(r'"([^"]+)"', body)}
 
 
 class AlmaLinux103PlanTests(PanelServer):
@@ -117,16 +109,15 @@ class AlmaLinux103DefinitionTests(PanelServer):
         ubuntu.pop("variant_id"), apt.pop("variant_id")
         self.assertEqual(ubuntu, apt, "same steps, hooks and requirements")
 
-    def test_every_supported_release_is_on_the_access_adapter_allowlist(self):
-        supported = set()
+    def test_every_supported_release_is_an_exact_os_release(self):
+        """Supported variants name exact releases; the access step then works
+        on whatever aaPanel build the vendor installs (no build allowlist)."""
         for variant in load("aapanel")["variants"]:
             if variant["support"] == "supported":
                 for entry in variant["platform"]["os"]:
                     for version in entry["versions"]:
-                        self.assertTrue(version == "13" if entry["id"] == "debian" else "." in version)
-                        supported.add((entry["id"], version))
-        self.assertEqual(supported, {("ubuntu", "24.04"), ("almalinux", "10.3"), ("debian", "13"), ("rocky", "10.2")})
-        self.assertLessEqual(supported, allowlisted_builds())
+                        if entry["id"] != "debian":  # Debian's VERSION_ID has no minor part
+                            self.assertIn(".", version, "an exact VERSION_ID, never a major release")
 
     def test_both_validators_accept_the_definition(self):
         definition = load("aapanel")

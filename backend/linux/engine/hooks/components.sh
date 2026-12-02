@@ -109,7 +109,7 @@ verify_panel_directadmin() { _dssa_verify_panel directadmin; }
 # --- aaPanel access (docs/design/aapanel-vendor-interface.md) ---------------------
 #
 # aapanel_configure_access  setup (a step, after the vendor installer):
-#   on a verified build only, set user aapanel (bt 6), a generated password
+#   wherever aaPanel's bt tool is installed, set user aapanel (bt 6), a generated password
 #   (bt 5) and entrance /aapanel (bt 28) through the vendor's stdin CLI, then
 #   read every field back and wait for the panel's loopback HTTPS page. bt 8
 #   (port, with vendor firewall changes) is never run, so the port stays the
@@ -132,52 +132,31 @@ DSSA_AAPANEL_UA='Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like
 # observed on every verified lab build (aaPanel 8.0.8). Empty refuses the run before any change.
 DSSA_AAPANEL_PAGE_MARKER='<title>aaPanel Linux panel</title>'
 
-# Verified builds, one per line:
-#   "<os id> <version> <bt wrapper sha256> <tools.py sha256> <ops>"
-# <version> must equal VERSION_ID exactly (an untested minor release never
-# matches); <ops> is a comma list from 5,6,28 (8 is never run here).
-# aaPanel 8.0.8 (see the interface document). Both active since 2026-11-28
-# (Vivek's approval for each). Ubuntu 22.04 and 26.04, Debian 13 and
-# Rocky 10.2 active since 2026-11-30 (Vivek's approval, after the adapter
-# passed on each with the same aaPanel 8.0.8 hashes). AlmaLinux and Rocky
-# plans also disclose the installer's SELinux and firewalld changes,
-# accepted at approval.
-_aapanel_verified_builds() {
-    printf '%s\n' \
-        "ubuntu 24.04 b38f62e70ee7a2ae2c1e0cb902af9f5f92c191223bece0594bf848bdc500b50e 23aefe9cfd041305c5a3b9c7caf3641ffc7d7012b5216c309a64e2280fc2acc1 5,6,28" \
-        "almalinux 10.3 b38f62e70ee7a2ae2c1e0cb902af9f5f92c191223bece0594bf848bdc500b50e 23aefe9cfd041305c5a3b9c7caf3641ffc7d7012b5216c309a64e2280fc2acc1 5,6,28" \
-        "ubuntu 22.04 b38f62e70ee7a2ae2c1e0cb902af9f5f92c191223bece0594bf848bdc500b50e 23aefe9cfd041305c5a3b9c7caf3641ffc7d7012b5216c309a64e2280fc2acc1 5,6,28" \
-        "ubuntu 26.04 b38f62e70ee7a2ae2c1e0cb902af9f5f92c191223bece0594bf848bdc500b50e 23aefe9cfd041305c5a3b9c7caf3641ffc7d7012b5216c309a64e2280fc2acc1 5,6,28" \
-        "debian 13 b38f62e70ee7a2ae2c1e0cb902af9f5f92c191223bece0594bf848bdc500b50e 23aefe9cfd041305c5a3b9c7caf3641ffc7d7012b5216c309a64e2280fc2acc1 5,6,28" \
-        "rocky 10.2 b38f62e70ee7a2ae2c1e0cb902af9f5f92c191223bece0594bf848bdc500b50e 23aefe9cfd041305c5a3b9c7caf3641ffc7d7012b5216c309a64e2280fc2acc1 5,6,28"
-}
+# The vendor's own command-line tool decides nothing about the OS or build:
+# DSSA installs aaPanel only where a supported variant selected it, then
+# sets the login through bt 6 (username), 5 (password) and 28 (entrance)
+# and checks every result (read-back of each field and the login page).
+# A changed vendor file with the same behaviour is accepted (2026-12-02:
+# aaPanel republished 8.0.8 with a new tools.py and the earlier exact-hash
+# pin refused a correct Ubuntu 24.04 install). What refuses is a wrong result.
+DSSA_AAPANEL_OPS="5,6,28"
 
 _aapanel_panel_dir() { printf '%s\n' "${DSSA_ROOT:-}/www/server/panel"; }
 
-# Sets AAPANEL_BT (the resolved, hash-verified wrapper, run by absolute
-# path) and AAPANEL_OPS for an allowlisted OS and build; fails otherwise.
+# Sets AAPANEL_BT (the resolved wrapper, run by absolute path) and
+# AAPANEL_OPS when aaPanel's tool is installed; otherwise prints why not
+# on stderr and fails (the caller withholds access and says so).
 _aapanel_gate() {
-    local bt tools wrapper_sha tools_sha os_id os_ver id ver a b ops line
+    local bt tools
     AAPANEL_BT="" AAPANEL_OPS=""
-    os_id="$(. "${DSSA_ROOT:-}/etc/os-release" 2>/dev/null && printf '%s' "${ID:-}")"
-    os_ver="$(. "${DSSA_ROOT:-}/etc/os-release" 2>/dev/null && printf '%s' "${VERSION_ID:-}")"
-    [[ -n "$os_id" && -n "$os_ver" ]] || return 1
-    bt="$(command -v bt 2>/dev/null)" || return 1
-    bt="$(readlink -f -- "$bt")" && [[ "$bt" == /* && -f "$bt" && -x "$bt" ]] || return 1
+    bt="$(command -v bt 2>/dev/null)" ||
+        { echo "aapanel: the panel's bt command was not found" >&2; return 1; }
+    bt="$(readlink -f -- "$bt")" && [[ "$bt" == /* && -f "$bt" && -x "$bt" ]] ||
+        { echo "aapanel: the panel's bt command is not a runnable file" >&2; return 1; }
     tools="$(_aapanel_panel_dir)/tools.py"
-    [[ -f "$tools" && ! -L "$tools" ]] || return 1
-    wrapper_sha="$(sha256sum -- "$bt" | awk '{print $1}')" || return 1
-    tools_sha="$(sha256sum -- "$tools" | awk '{print $1}')" || return 1
-    while read -r id ver a b ops; do
-        [[ "$id" == "$os_id" && "$os_ver" == "$ver" ]] || continue
-        [[ "$a" == "$wrapper_sha" && "$b" == "$tools_sha" ]] || continue
-        # Only the operations this adapter supports.
-        ops="$(tr ',' '\n' <<< "$ops" | grep -xE '5|6|28' | paste -sd, -)"
-        [[ -n "$ops" ]] || return 1
-        AAPANEL_BT="$bt" AAPANEL_OPS="$ops"
-        return 0
-    done < <(_aapanel_verified_builds)
-    return 1
+    [[ -f "$tools" && ! -L "$tools" ]] ||
+        { echo "aapanel: the panel's tools.py was not found in /www/server/panel" >&2; return 1; }
+    AAPANEL_BT="$bt" AAPANEL_OPS="$DSSA_AAPANEL_OPS"
 }
 
 # One vendor operation: input on stdin, its own session (no controlling
@@ -342,7 +321,7 @@ aapanel_configure_access() {
                 { echo "aapanel: cannot clear a stale access record; refusing" >&2; return 1; }
             echo "aapanel: cleared a stale access record" >&2
         fi
-        echo "aapanel: access setup skipped: this OS and aaPanel build are not verified for DSSA; access details withheld" >&2
+        echo "aapanel: access setup skipped because aaPanel's own tool is missing (see above); access details withheld" >&2
         return 0
     fi
     # The page cannot be verified without its marker: refuse before any
