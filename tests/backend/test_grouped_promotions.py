@@ -4,8 +4,9 @@ Source: dssa-lab-evidence/grouped-promotion-review/promotion-matrix.json
 (first review: 96 variants in 39 components, 21 already supported, 70
 promoted by group, 5 held). The panel hold closure (same day, revision 2)
 promoted CyberPanel's apt variant and added an exact Ubuntu 24.04 aaPanel
-variant ahead of the unchanged draft fallbacks: 97 variants, 93 supported,
-4 held drafts. The held drafts keep the lab-only gate, and the platforms no
+variant ahead of the unchanged draft fallbacks (97 variants, 93 supported).
+The 2026-12-02 exact-scope promotions add three supported variants:
+100 variants, 96 supported, 4 held drafts. The held drafts keep the lab-only gate, and the platforms no
 variant declares stay BLOCKED.
 """
 
@@ -19,9 +20,9 @@ from tests.backend.test_journal_rollback import PLAN_A
 from tests.backend.test_panels import PanelServer
 
 HELD_DRAFTS = {
-    ("aapanel", "apt-vendor-installer"),     # Ubuntu 22.04/26.04, Debian 12/13: no enabled Apply + hand login yet
-    ("aapanel", "dnf-vendor-installer"),     # every EL 9/10 release but AlmaLinux 10.3 (incl. Rocky 10.2)
-    ("cyberpanel", "dnf-vendor-installer"),  # no DNF run; AlmaLinux 10 upstream installer caveat
+    ("aapanel", "apt-vendor-installer"),     # broad fallback; exact Debian 13 is supported
+    ("aapanel", "dnf-vendor-installer"),     # broad fallback; exact AlmaLinux 10.3 and Rocky 10.2 supported
+    ("cyberpanel", "dnf-vendor-installer"),  # broad fallback; exact AlmaLinux 10.3 supported
     ("mongodb", "debian12-vendor"),          # deferred: no Debian 12 lab run for its repository
 }
 PANELS = ("aapanel", "cyberpanel", "hestia", "cloudpanel", "cpanel", "plesk", "directadmin")
@@ -84,12 +85,12 @@ def host_of(variant):
 
 class MatrixTests(PanelServer):
 
-    def test_support_matches_the_matrix_for_all_97_variants(self):
+    def test_support_matches_the_matrix_for_all_100_variants(self):
         seen = {(c, v["variant_id"]): v["support"] for c, v in all_variants()}
-        self.assertEqual(len(seen), 97)
+        self.assertEqual(len(seen), 100)
         self.assertEqual(len({c for c, _ in seen}), 39)
         self.assertEqual({k for k, s in seen.items() if s == "draft"}, HELD_DRAFTS)
-        self.assertEqual(sum(s == "supported" for s in seen.values()), 93)
+        self.assertEqual(sum(s == "supported" for s in seen.values()), 96)
         # The aaPanel exact-build variants (adapter allowlist unchanged).
         for variant in ("ubuntu2404-vendor-installer", "almalinux103-vendor-installer"):
             self.assertEqual(seen[("aapanel", variant)], "supported", variant)

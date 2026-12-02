@@ -141,7 +141,7 @@ class PackageScriptTests(unittest.TestCase):
         with tarfile.open(archive) as tar:
             names = tar.getnames()
             cyberpanel = json.load(tar.extractfile(f"{name}/definitions/components/cyberpanel.json"))
-            self.assertEqual([v["variant_id"] for v in cyberpanel["variants"]], ["apt-vendor-installer"])
+            self.assertEqual([v["variant_id"] for v in cyberpanel["variants"]], ["apt-vendor-installer", "almalinux103-vendor-installer"])
             supports = set()
             for member in names:
                 if member.startswith(f"{name}/definitions/components/") and member.endswith(".json"):

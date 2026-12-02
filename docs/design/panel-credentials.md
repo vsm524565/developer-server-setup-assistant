@@ -89,11 +89,12 @@ in progress, so nothing is touched.
 `cyberpanel_configure_access` runs after the vendor installer:
 
 1. The administrator `admin` must exist in CyberPanel's database (read with
-   the panel's own Python and Django models). The AlmaLinux 10.3 lab run
-   (plan 35577928) ended without one and its sign-in said "Administrator
-   matching query does not exist.". A password reset cannot create the
-   missing account, so DSSA sets no password, withholds access and fails
-   the step.
+   the panel's own Python and Django models). If it is absent, DSSA sets
+   no password, withholds access and fails the step; resetting a password
+   cannot create a missing account. The earlier missing-administrator claim
+   for plan `35577928` was not substantiated: the browser test omitted input
+   events required by Angular. On 2026-12-02 the existing account and login
+   were verified; no account repair was needed.
 2. A generated password, root-only in `/root/.dssa/cyberpanel-password`
    (reused, never rotated), is set with the vendor's `adminPass.py
    --password-file`, or, on panels without that flag, with the same vendor
@@ -107,3 +108,36 @@ in progress, so nothing is touched.
 
 CyberPanel's own `/etc/cyberpanel/adminPass` keeps the installer's random
 password, which no longer signs in after step 2.
+
+
+## Live acceptance (2026-12-02)
+
+At checkpoint `ba95f72`, fresh AlmaLinux 10.3 x86_64 CyberPanel Apply
+`360162d0-3fec-45a6-8d52-49e32cb0fd91` (job `ea1a36c554f139fc`) exited 0,
+passed verification and recorded installation. The owner opened the report,
+revealed the password through Secret Share, and signed in to `/base/`.
+The report displayed expiry and a 10-reveal limit. Target/controller scans
+checked 143 DSSA files with zero credential matches and zero unreadable files.
+Evidence: `/home/vivek/dssa-lab-evidence/cyberpanel-final-20261202/results.json`.
+
+Saved-server and temporary aaPanel report/reveal/login flows, plus recovery
+through a new temporary connection after cleanup, passed in
+`/home/vivek/dssa-lab-evidence/panel-recovery-live-20261201/results.json`.
+Recovery did not rotate the password; exactly 10 reveals exhausted the test link.
+An actual isolated-lab restart retired controlled pending/creating records,
+deleted their keys and preserved real records. Controlled network-delivery
+failure was recoverable; these were fault-injection checks, not failures of
+real password deliveries. Evidence:
+`/home/vivek/dssa-lab-evidence/panel-recovery-resume-20261202/restart-failure-checks.json`.
+Vivek accepted 24-hour expiry from existing Secret Share tests; no live
+24-hour wait is required. These results do not change support flags or
+constitute production-cutover approval.
+
+## Exact-scope promotion checkpoint
+
+Source support now includes aaPanel `debian13-vendor-installer` and
+`rocky102-vendor-installer`, and CyberPanel `almalinux103-vendor-installer`
+(x86_64 only). Broad draft fallbacks are unchanged. The aaPanel exact-build
+allowlist, disclosures, typed acceptance and release-mode draft rejection
+remain in force. Promotion uses the acceptance evidence above; no duplicate
+installation is required. Production deployment remains owner-gated.

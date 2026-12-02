@@ -10,8 +10,9 @@ loopback HTTPS page verified, 0 credential matches) and the operator's hand
 login (docs/design/aapanel-vendor-interface.md). Its variant carries an apt
 host-change disclosure limited to what was observed there.
 
+Debian 13 and Rocky 10.2 were promoted after report/reveal/login acceptance on 2026-12-02.
 Exact releases are matched before the draft fallbacks. Ubuntu 22.04/26.04,
-Debian 12/13 and every other EL release keep their draft variant until their
+Debian 12 and other unpromoted EL releases keep their draft variant until their
 own checks; unlisted releases stay blocked. The installer disclosures, the
 typed host-change acceptance and the access adapter's build allowlist still
 apply, and every supported release is on that allowlist.
@@ -34,9 +35,9 @@ FALLBACK = "dnf-vendor-installer"
 DRAFT = (
     ("dnf", "almalinux", "10"), ("dnf", "almalinux", "10.0"), ("dnf", "almalinux", "10.2"),
     ("dnf", "almalinux", "10.4"), ("dnf", "almalinux", "10.30"), ("dnf", "almalinux", "9.6"),
-    ("dnf", "rocky", "10.3"), ("dnf", "rocky", "10.2"), ("dnf", "rocky", "9.6"),
+    ("dnf", "rocky", "10.3"), ("dnf", "rocky", "9.6"),
 )
-APT_DRAFT = (("ubuntu", "22.04"), ("ubuntu", "26.04"), ("debian", "12"), ("debian", "13"))
+APT_DRAFT = (("ubuntu", "22.04"), ("ubuntu", "26.04"), ("debian", "12"))
 BLOCKED = (("dnf", "almalinux", "8.10"), ("dnf", "rocky", "8.10"), ("dnf", "fedora", "10.3"),
            ("apt", "ubuntu", "20.04"), ("apt", "debian", "11"))
 HOOKS = Path(__file__).resolve().parents[2] / "backend/linux/engine/hooks/components.sh"
@@ -59,7 +60,7 @@ class AlmaLinux103PlanTests(PanelServer):
         self.assertEqual((entry["variant_id"], entry["support"], entry["decision"], entry["action"]),
                          (PROMOTED, "supported", "INSTALL", "INSTALL"), entry["reasons"])
         self.assertNotIn("draft", " ".join(entry["reasons"]))
-        disclosure = load("aapanel")["variants"][2]["install_disclosure"]
+        disclosure = next(v for v in load("aapanel")["variants"] if v["variant_id"] == PROMOTED)["install_disclosure"]
         self.assertEqual(entry["details"], {"panel": "aapanel", "reversible": False, "disclosure": disclosure})
         self.assertTrue(any("Not reversible" in r for r in entry["reasons"]))
 
@@ -98,7 +99,7 @@ class AlmaLinux103DefinitionTests(PanelServer):
 
     def test_the_exact_variants_match_their_fallbacks_apart_from_scope(self):
         variants = {v["variant_id"]: v for v in load("aapanel")["variants"]}
-        self.assertEqual(list(variants), [UBUNTU24, APT_FALLBACK, PROMOTED, FALLBACK])
+        self.assertEqual(list(variants), [UBUNTU24, "debian13-vendor-installer", APT_FALLBACK, PROMOTED, "rocky102-vendor-installer", FALLBACK])
         promoted, fallback = dict(variants[PROMOTED]), dict(variants[FALLBACK])
         self.assertEqual(promoted.pop("platform")["os"], [{"id": "almalinux", "versions": ["10.3"]}])
         self.assertEqual(fallback.pop("platform")["os"],
@@ -122,9 +123,9 @@ class AlmaLinux103DefinitionTests(PanelServer):
             if variant["support"] == "supported":
                 for entry in variant["platform"]["os"]:
                     for version in entry["versions"]:
-                        self.assertIn(".", version, "an exact VERSION_ID, never a major release")
+                        self.assertTrue(version == "13" if entry["id"] == "debian" else "." in version)
                         supported.add((entry["id"], version))
-        self.assertEqual(supported, {("ubuntu", "24.04"), ("almalinux", "10.3")})
+        self.assertEqual(supported, {("ubuntu", "24.04"), ("almalinux", "10.3"), ("debian", "13"), ("rocky", "10.2")})
         self.assertLessEqual(supported, allowlisted_builds())
 
     def test_both_validators_accept_the_definition(self):
@@ -135,7 +136,7 @@ class AlmaLinux103DefinitionTests(PanelServer):
 
     def test_the_draft_fallbacks_are_still_refused_at_apply(self):
         for manager, os_id, version, variant in (("dnf", "almalinux", "10.2", FALLBACK),
-                                                 ("apt", "debian", "13", APT_FALLBACK)):
+                                                 ("apt", "debian", "12", APT_FALLBACK)):
             with self.subTest(variant=variant):
                 self.setUp()
                 self.os(os_id, version)

@@ -190,16 +190,18 @@ are supported. Each supported release is also on the allowlist above:
 | Variant | Releases | Support |
 | --- | --- | --- |
 | `ubuntu2404-vendor-installer` | Ubuntu 24.04 | supported, with an apt host-change disclosure |
-| `apt-vendor-installer` | Ubuntu 22.04, 26.04; Debian 12, 13 | draft (unchanged fallback) |
+| `debian13-vendor-installer` | Debian 13 x86_64 | supported; report/reveal/login passed |
+| `apt-vendor-installer` | Ubuntu 22.04, 24.04, 26.04; Debian 12, 13 | draft (unchanged fallback; exact supported matches take precedence) |
 | `almalinux103-vendor-installer` | AlmaLinux 10.3 | supported, dnf disclosure |
-| `dnf-vendor-installer` | AlmaLinux/Rocky 9 and 10, including Rocky 10.2 | draft (unchanged fallback) |
+| `rocky102-vendor-installer` | Rocky 10.2 x86_64 | supported; report/reveal/login passed |
+| `dnf-vendor-installer` | AlmaLinux/Rocky 9 and 10 | draft (unchanged fallback; exact supported matches take precedence) |
 
 The Ubuntu 24.04 disclosure states what was observed there (ufw stayed
 active and the panel port was reachable from another host) and that the
 firewall rules were not compared before and after; approval needs
-`aapanel-host-changes` typed. Ubuntu 22.04/26.04, Debian 13 and Rocky 10.2
-are allowlisted and passed the adapter, but stay draft until their first
-enabled DSSA Apply and hand login. Debian 12 is not allowlisted. The
+`aapanel-host-changes` typed. Debian 13 and Rocky 10.2 passed enabled Apply,
+Secret Share reveal and hand login; their exact variants are supported.
+Ubuntu 22.04/26.04 remain draft. Debian 12 is not allowlisted. The
 allowlist was not changed; `tests/backend/test_aapanel_promotion.py` keeps
 every supported release on it.
 

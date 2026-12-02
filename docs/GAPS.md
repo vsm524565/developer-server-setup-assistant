@@ -15,22 +15,21 @@
   handles after adding ShareStore controller locks. Ensure App test teardown
   explicitly detaches the store; retain locks for the live controller lifetime.
 
-- [MEDIUM] Panel password-link recovery (implemented 2026-12-01, not yet
-  verified live): the recorded owner picks a saved server or one of their
-  own live temporary connections whose pinned host key is the plan's; the
-  original plan is not rebound; ownership, validity and pinning are checked
-  again right before the share run, which holds the connection. Still to
-  verify in a browser after an owner-approved deployment: reconnect ->
-  report -> new link -> reveal -> panel sign-in.
+- [RESOLVED 2026-12-02] Panel password-link recovery: saved-server and
+  temporary aaPanel report/reveal/login passed, including renewal through
+  a new temporary connection after cleanup without password rotation.
+  Restart fault injection retired pending/creating records with no keys and
+  preserved real records; controlled network-delivery failure allowed renewal.
+  See docs/design/panel-credentials.md for the evidence paths. The owner
+  accepted existing Secret Share expiry tests; no live 24-hour wait is pending.
 
-- [MEDIUM] Panel credentials (2026-12-01) are verified with a stand-in
-  CyberPanel and a local Secret Share fixture only. Still live: the
-  CyberPanel administrator check, password set and loopback sign-in on a
-  real panel (Ubuntu and AlmaLinux); a saved-server Apply that makes a link;
-  the report -> reveal -> panel sign-in browser flow; and a renewal after a
-  failed or expired link. CyberPanel's own /etc/cyberpanel/adminPass keeps
-  the installer's password, which no longer signs in after DSSA sets its
-  own; decide whether to say so on the server as well.
+- [RESOLVED 2026-12-02] CyberPanel credentials: fresh AlmaLinux 10.3 Apply
+  `360162d0-3fec-45a6-8d52-49e32cb0fd91` passed installation, verification,
+  report -> Secret Share reveal -> browser sign-in. No missing administrator
+  was established; the earlier browser test omitted Angular input events.
+  Scans found zero credential matches in 143 DSSA files. CyberPanel's own
+  /etc/cyberpanel/adminPass retains the installer password after DSSA sets its
+  own; explaining that stale vendor file remains a LOW documentation follow-up.
 
 - [LOW] The assignment named https://secre.vivekshyamm.com. That name
   presents a *.dotspeaks.com certificate, so DSSA keeps
@@ -39,12 +38,11 @@
 - [LOW] The report shows a link's reveal limit, not how many reveals are
   left; the service's status call only answers for the renewal check.
 
-- [LOW] Panel hold closure (2026-12-01) still to observe: aaPanel's first
-  enabled Apply and hand login on Debian 13 and Rocky 10.2 (and later
-  Ubuntu 22.04/26.04) before their exact variants are promoted; a ufw rule
-  comparison on Ubuntu 24.04; a CyberPanel install on AlmaLinux (its dnf
-  variant stays draft) and on Ubuntu 22.04 and 26.04 (promoted with the apt
-  group on the Ubuntu 24.04 evidence). Record plan IDs in the matrix.
+- [RESOLVED 2026-12-02] Exact-scope source promotions: aaPanel Debian 13
+  and Rocky 10.2, and CyberPanel AlmaLinux 10.3, passed full Apply and
+  report/reveal/login. Broader draft fallbacks and MongoDB Debian 12 remain
+  draft. No production cutover is implied. Ubuntu 24.04 ufw before/after
+  comparison remains an unrecorded LOW evidence gap.
 
 - [LOW] CyberPanel's installer output redaction hides whole lines with
   `IDENTIFIED BY` and values after `password`/`passwd`/`pass` labels. A

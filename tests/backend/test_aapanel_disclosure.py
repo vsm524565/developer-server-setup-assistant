@@ -70,7 +70,7 @@ class DisclosurePlanTests(PanelServer):
         self.assertEqual([n for n, _, _ in risky_steps(plan_of(entry, "ubuntu24"))], ["aapanel", ACK])
 
     def test_the_apt_draft_fallback_has_no_disclosure(self):
-        self.os("debian", "13")
+        self.os("debian", "12")
         entry = self.plan_with("aapanel", "apt")
         self.assertEqual((entry["variant_id"], entry["support"]), ("apt-vendor-installer", "draft"))
         self.assertEqual(entry["details"], {"panel": "aapanel", "reversible": False})
