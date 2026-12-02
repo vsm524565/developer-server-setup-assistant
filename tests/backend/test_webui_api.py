@@ -40,7 +40,8 @@ class ApiBase(unittest.TestCase):
         patcher = mock.patch.dict(os.environ, {"XDG_STATE_HOME": str(base / "state")})
         patcher.start()
         self.addCleanup(patcher.stop)
-        self.config = Config(base / "webui", testing=self.TESTING)
+        self.config = Config(base / "webui", testing=self.TESTING,
+                             known_hosts=base / "known_hosts", master_key=base / "dssa_master_ed25519")
         self.app = App(self.config)
         self.app.users.add("alice", PASSWORD)
         self.config.inventory.write_text("{}")  # list_targets is mocked below

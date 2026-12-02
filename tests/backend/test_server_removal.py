@@ -24,6 +24,11 @@ class RemovalBase(HttpBase):
 
     def setUp(self):
         super().setUp()
+        # Never the operator's own ~/.ssh/known_hosts (2026-12-02: an earlier
+        # version of this test overwrote it): a private file for this test.
+        self.config.known_hosts = Path(self.tmp.name) / "known_hosts"
+        real = Path.home() / ".ssh/known_hosts"
+        assert self.config.known_hosts.resolve() != real.resolve()
         self.config.home.mkdir(parents=True, exist_ok=True)
         self.servers = [{"target_id": "web1", "host": "203.0.113.10", "ssh_user": "root", "ssh_port": 22},
                         {"target_id": "web2", "host": "203.0.113.20", "ssh_user": "root", "ssh_port": 22}]

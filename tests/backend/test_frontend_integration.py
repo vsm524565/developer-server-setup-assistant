@@ -67,7 +67,8 @@ class FrontendBase(unittest.TestCase):
                 for variant in data["variants"]:
                     variant["support"] = "draft"
                 (definitions / f"{component}.json").write_text(json.dumps(data))
-        self.config = Config(base / "webui", definitions_dir=definitions, testing=self.TESTING)
+        self.config = Config(base / "webui", definitions_dir=definitions, testing=self.TESTING,
+                             known_hosts=base / "known_hosts", master_key=base / "dssa_master_ed25519")
         self.app = App(self.config)
         self.addCleanup(self.app.shares.detach)
         self.app.users.add("alice", PASSWORD)

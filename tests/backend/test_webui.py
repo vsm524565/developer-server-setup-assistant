@@ -97,7 +97,11 @@ class HttpBase(unittest.TestCase):
                 for variant in data["variants"]:
                     variant["support"] = "draft"
                 path.write_text(json.dumps(data))
-        self.config = Config(Path(self.tmp.name) / "webui", definitions_dir=definitions, testing=self.TESTING)
+        # A private known_hosts and master key: a test must never write the
+        # operator's own ~/.ssh files (2026-12-02 incident).
+        self.config = Config(Path(self.tmp.name) / "webui", definitions_dir=definitions, testing=self.TESTING,
+                             known_hosts=Path(self.tmp.name) / "known_hosts",
+                             master_key=Path(self.tmp.name) / "dssa_master_ed25519")
         # App() looks at stored plans when it starts: never the real state folder.
         patcher = mock.patch.dict(os.environ, {"XDG_STATE_HOME": str(Path(self.tmp.name) / "state")})
         patcher.start()
