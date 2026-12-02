@@ -210,6 +210,28 @@ def enrol(target_id, host, port, user, password, fingerprint, keys, master_key, 
     return entry
 
 
+def remove_saved(target_id, inventory, known_hosts, runner=subprocess.run):
+    """Forget a saved server: its inventory entry and, unless another saved
+    server uses the same address, the host keys pinned for it. Returns the
+    removed entry. DSSA's key on the server itself is not touched."""
+
+    entries = _load_inventory(inventory)
+    found = [s for s in entries["servers"] if s.get("target_id") == target_id]
+    if not found:
+        raise EnrolError(f"There is no saved server named {target_id}.")
+    entry = found[0]
+    entries["servers"] = [s for s in entries["servers"] if s.get("target_id") != target_id]
+    _save_inventory(inventory, entries)
+    host, port = entry.get("host"), entry.get("ssh_port") or 22
+    known = Path(known_hosts)
+    if host and known.is_file() and not any(s.get("host") == host for s in entries["servers"]):
+        for name in (host, f"[{host}]:{port}") if int(port) != 22 else (host,):
+            runner(["ssh-keygen", "-R", name, "-f", str(known)], stdin=subprocess.DEVNULL,
+                   capture_output=True, text=True, timeout=15, check=False)
+        Path(f"{known}.old").unlink(missing_ok=True)  # ssh-keygen's copy of the earlier file
+    return entry
+
+
 def _load_inventory(path):
     path = Path(path)
     if not path.exists():

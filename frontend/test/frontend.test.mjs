@@ -100,6 +100,11 @@ const bridge = http.createServer((req, res) => {
     if (req.url === `/api/plans/${PLAN}/apply`) return json(400, { error: "refused", message: "Apply refused: <expired>.", issues: [] });
     if (req.url === `/api/plans/${PLAN}/report`) return json(200, { job_id: "00112233aabbccdd" });
     if (req.url === `/api/plans/${PLAN}/share`) { state.shareBody=value;return json(200, { job_id: "00112233aabbccdd" }); }
+    if (req.url === "/api/servers/web1/remove") {
+      state.removeBody = value;
+      if (value.confirm !== "web1") return json(400, { error: "refused", message: "Type web1 to confirm the removal; nothing was removed." });
+      return json(200, {});
+    }
     if (req.url === `/api/plans/${PLAN}/access`) { state.accessBody=value;return json(200, { job_id: "00112233aabbccdd" }); }
     if (req.url === "/api/jobs/00112233aabbccdd") return json(200, { id: "00112233aabbccdd", kind: "apply", plan_id: PLAN, target: "web1", user: "alice", can_stop:true });
     if (req.url.startsWith("/api/jobs/00112233aabbccdd/poll")) return json(200, { offset: 3, text: "<a>", running: true, exit_code: null, seen: req.url });
@@ -489,4 +494,23 @@ test("owner Stop form posts CSRF and redirects to the same run", async () => {
   assert.equal(refused.status,403);assert.equal(state.stopRequested,false);
   const answer=await post("/jobs/00112233aabbccdd/stop",{csrf},cookie);
   assert.equal(answer.headers.get("location"),"/jobs/00112233aabbccdd");assert.equal(state.stopRequested,true);
+});
+
+test("a saved server can be removed after typing its name", async () => {
+  const { cookie, csrf } = await loginWithCsrf();
+  const list = await (await get("/servers", cookie)).text();
+  assert.ok(list.includes('href="/servers/web1/remove"'));
+  const page = await get("/servers/web1/remove", cookie);
+  assert.equal(page.headers.get("x-dssa-served-by"), "frontend");
+  const body = await page.text();
+  assert.ok(body.includes('action="/servers/web1/remove"') && body.includes('name="confirm"'));
+  assert.ok(body.includes("Nothing changes on the server itself"));
+  let r = await post("/servers/web1/remove", { csrf, confirm: "web" }, cookie);
+  assert.equal(r.status, 400);
+  assert.ok((await r.text()).includes("Type web1 to confirm the removal"));
+  r = await post("/servers/web1/remove", { csrf, confirm: "web1" }, cookie);
+  assert.equal(r.headers.get("location"), "/servers");
+  assert.deepEqual(state.removeBody, { confirm: "web1" });
+  assert.equal((await post("/servers/web1/remove", { csrf: "bad", confirm: "web1" }, cookie)).status, 403);
+  assert.equal((await get("/servers/Bad%20Name/remove", cookie)).status, 400);
 });

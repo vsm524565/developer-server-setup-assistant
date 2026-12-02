@@ -125,6 +125,9 @@ class App:
         self.cleanup_pending = {}
         # Owner-only Secret Share links for aaPanel (private, owner-scoped).
         self.shares = secret_share.ShareStore(config.home / "secret-shares")
+        # Saved servers removed in the web UI: their plans and reports stay
+        # readable (read-only) for everyone who could read them before.
+        self.removed_servers = self.load_removed_servers()
         self.lock = threading.Lock()
         # Links a restart left half made fail as "interrupted", unless another
         # controller shares this folder (its runs may be in progress).
@@ -354,6 +357,10 @@ class App:
             entry = enrolment.enrol(name, pending["host"], pending["port"], pending["user"], password,
                                     fingerprint, pending["keys"], self.config.master_key,
                                     self.config.known_hosts, self.config.inventory, pending["lab"])
+        if entry["target_id"] in self.removed_servers:
+            with self.lock:
+                self.removed_servers.pop(entry["target_id"], None)
+                self._save_removed_servers()
         self.audit(user, "server_added", target=entry["target_id"], host=entry["host"], fingerprint=fingerprint)
         return entry
 
@@ -531,6 +538,52 @@ class App:
             raise ApprovalError(f"This plan was not made on the temporary server {target}. "
                                 "Make a new plan.")
 
+    def load_removed_servers(self):
+        path = self.config.home / "removed-servers.json"
+        try:
+            data = json.loads(path.read_text()) if path.is_file() and not path.is_symlink() else {}
+        except (OSError, ValueError):
+            data = {}
+        return {k: v for k, v in data.items() if isinstance(k, str) and TARGET_RE.fullmatch(k) and isinstance(v, dict)}
+
+    def _save_removed_servers(self):
+        path = self.config.home / "removed-servers.json"
+        temporary = path.with_name(path.name + ".tmp")
+        fd = os.open(temporary, os.O_WRONLY | os.O_CREAT | os.O_TRUNC | os.O_NOFOLLOW, 0o600)
+        with os.fdopen(fd, "w") as handle:
+            json.dump(self.removed_servers, handle, indent=1)
+        os.replace(temporary, path)
+
+    def remove_saved(self, user, target, typed):
+        """Remove a saved server (any signed-in user, as saved servers are
+        shared): its inventory entry and pinned host keys. Refused while a
+        run or action uses it. Its plans and reports stay readable."""
+
+        if not TARGET_RE.fullmatch(target or ""):
+            raise ValueError("Invalid server.")
+        if (typed or "").strip() != target:
+            raise ApprovalError(f"Type {target} to confirm the removal; nothing was removed.")
+        with self.lock:
+            if target in self.temporary:
+                raise ApprovalError(f"{target} is a temporary connection; end its access from the Workspace instead.")
+            if not any(e["target_id"] == target for e in self.targets()):
+                raise KeyError(f"There is no saved server named {target}.")
+            if self.actions.get(target) or self.running_on(target):
+                raise ApprovalError(f"A run is in progress on {target}; remove it once the run has finished.")
+            try:
+                entry = enrolment.remove_saved(target, self.config.inventory, self.config.known_hosts)
+            except enrolment.EnrolError as error:
+                raise ApprovalError(str(error)) from None
+            self.removed_servers[target] = {"host": entry.get("host"), "removed_at": int(time.time()), "by": user}
+            self._save_removed_servers()
+            self.records.pop(target, None)
+        self.audit(user, "server_removed", target=target, host=entry.get("host"))
+        return entry
+
+    def removed_server(self, target):
+        """A saved server removed in the web UI (and not saved again)."""
+        return target in self.removed_servers and not any(e["target_id"] == target for e in self.targets())
+
     def historical(self, plan_id, target):
         """True for a plan made on a temporary connection that is not the live
         one any more: legacy (no connection recorded), ended, or replaced by
@@ -538,7 +591,8 @@ class App:
 
         owner = self.plan_owners.get(plan_id)
         if owner is None:
-            return False
+            # A saved server's plan: read-only once the server was removed.
+            return self.removed_server(target)
         meta = self.temporary.get(target)
         return owner["connection"] is None or meta is None or meta.get("tag") != owner["connection"]
 
@@ -624,7 +678,7 @@ class App:
         owner = self.plan_owners.get(plan_id)
         if owner is not None:
             return owner["owner"] is not None and owner["owner"] == user
-        saved = any(entry["target_id"] == target for entry in self.targets())
+        saved = any(entry["target_id"] == target for entry in self.targets()) or self.removed_server(target)
         if plan_id is not None:
             # Every plan made on a temporary server has a record (bound before
             # it is stored, or upgraded at start), so a plan without one is a
@@ -2512,7 +2566,7 @@ class Handler(BaseHTTPRequestHandler):
         preflight or any action (Codex review of 839a377)."""
 
         target = plan["target"]["target_id"]
-        legacy = self.app.plan_owners[plan_id]["connection"] is None
+        legacy = (self.app.plan_owners.get(plan_id) or {}).get("connection") is None
         # Authorized by plan_page (recorded owner) before this reads anything.
         # Offline: the owner's private Secret Share record, if one exists.
         share = self.app.shares.for_owner(plan_id, session["user"])

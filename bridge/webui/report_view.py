@@ -103,6 +103,7 @@ def get_view(app, user, plan_id):
     state = dict(state, report=report)
     if historical:
         state['legacy'] = (app.plan_owners.get(plan_id) or {}).get('connection') is None
+        state['removed_server'] = plan_id not in app.plan_owners and app.removed_server(plan['target']['target_id'])
     else:
         state['already_run'] = (dict(status=report['status'], outcomes=', '.join(
             f"{r['component']}: {r['outcome']}" for r in report['rows']))

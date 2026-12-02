@@ -181,7 +181,9 @@ export function createFrontend(config) {
       (parts[1] === "batches" && /^[0-9a-f]{16}$/.test(parts[2] || "") &&
        ((req.method === "GET" && parts.length === 3) ||
         (req.method === "POST" && parts.length === 4 && ["approve", "apply"].includes(parts[3]))));
-    const native = batchPath || runPath || addPath || route === "GET /" || route === "GET /account/password" || route === "POST /account/password" ||
+    const removePath = parts.length === 4 && parts[1] === "servers" && parts[3] === "remove" &&
+      (req.method === "GET" || req.method === "POST");
+    const native = removePath || batchPath || runPath || addPath || route === "GET /" || route === "GET /account/password" || route === "POST /account/password" ||
       route === "GET /servers" || route === "GET /jobs" || serverScreen ||
       (req.method === "GET" && parts.length === 3 && parts[1] === "servers" && parts[2] !== "add");
     if (!native) {
@@ -217,6 +219,23 @@ export function createFrontend(config) {
       if (route === "GET /") {
         const answer = await call("GET", "/api/workspace", { token });
         return send(res, 200, workspace.workspacePage(me, version, answer));
+      }
+      if (removePath) {
+        const target = decodeURIComponent(parts[2]);
+        if (!TARGET_RE.test(target)) return send(res, 400, pages.errorPage(me, version, "Not done", "Invalid server.", "/servers"));
+        if (req.method === "GET") return send(res, 200, pages.removeServerPage(me, version, target));
+        const fields = await form(req);
+        try {
+          await call("POST", `/api/servers/${target}/remove`, { token, csrf: fields.get("csrf") || "",
+            body: { confirm: fields.get("confirm") || "" } });
+        } catch (error) {
+          if (error instanceof BridgeError && error.code === "csrf") return send(res, 403, plans.refusedPage(me, version));
+          if (error instanceof BridgeError && error.status < 500) {
+            return send(res, error.status === 404 ? 404 : 400, pages.removeServerPage(me, version, target, error.message));
+          }
+          throw error;
+        }
+        return redirect(res, "/servers");
       }
       if (route === "GET /servers") {
         const answer = await call("GET", "/api/servers", { token });

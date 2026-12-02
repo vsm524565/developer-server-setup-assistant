@@ -38,10 +38,17 @@ export function serversPage(me, version, servers, testing) {
   if (!servers.length) {
     return layout("Saved servers", html`<p>No saved servers yet.</p><p><a class="button" href="/servers/add">Add server</a></p>`, me, version);
   }
-  const rows = servers.map((t) => html`<tr><td><a href="/servers/${encodeURIComponent(t.target_id)}">${t.target_id}</a></td><td><code>${t.host}</code></td>${testing ? html`<td>${t.lab ? "lab" : ""}</td>` : ""}<td><a href="/servers/${encodeURIComponent(t.target_id)}/apps" aria-label="Applications on ${t.target_id}">Applications &rarr;</a></td></tr>`);
+  const rows = servers.map((t) => html`<tr><td><a href="/servers/${encodeURIComponent(t.target_id)}">${t.target_id}</a></td><td><code>${t.host}</code></td>${testing ? html`<td>${t.lab ? "lab" : ""}</td>` : ""}<td><a href="/servers/${encodeURIComponent(t.target_id)}/apps" aria-label="Applications on ${t.target_id}">Applications &rarr;</a></td><td><a href="/servers/${encodeURIComponent(t.target_id)}/remove" aria-label="Remove ${t.target_id}">Remove</a></td></tr>`);
   const kind = testing ? html`<th scope="col">Kind</th>` : "";
-  const body = html`<p class="hint">Choose a server to browse its applications.</p><table><caption class="visually-hidden">Saved servers</caption><tr><th scope="col">Server</th><th scope="col">Host</th>${kind}<th scope="col">Open</th></tr>${rows}</table><p class="hint"><a href="/batch">Batch plan</a> (several servers or applications) stays available from the earlier screen.</p>`;
+  const body = html`<p class="hint">Choose a server to browse its applications.</p><table><caption class="visually-hidden">Saved servers</caption><tr><th scope="col">Server</th><th scope="col">Host</th>${kind}<th scope="col">Open</th><th scope="col"><span class="visually-hidden">Remove</span></th></tr>${rows}</table><p class="hint"><a href="/batch">Batch plan</a> (several servers or applications) stays available from the earlier screen.</p>`;
   return layout("Saved servers", body, me, version);
+}
+
+// Removing a saved server: typed-name confirmation (the bridge decides).
+export function removeServerPage(me, version, target, error) {
+  const alert = error ? html`<p class="error" role="alert">${error}</p>` : "";
+  const body = html`${alert}<p>DSSA forgets <b>${target}</b>: it leaves Saved servers and DSSA no longer trusts its host key, so nothing can be planned or run on it. Its plans and reports stay readable. Nothing changes on the server itself: DSSA's SSH key stays authorized there; remove that key on the server if it is still in use.</p><form method="post" action="/servers/${target}/remove">${csrfField(me)}<label>Type <b>${target}</b> to confirm <input name="confirm" autocomplete="off" required></label><button>Remove server</button></form><p><a href="/servers">&larr; Saved servers</a></p>`;
+  return layout(`Remove ${target}`, body, me, version);
 }
 
 export function serverPage(me, version, server) {

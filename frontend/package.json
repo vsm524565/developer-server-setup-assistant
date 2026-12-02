@@ -1,6 +1,6 @@
 {
   "name": "dssa-frontend",
-  "version": "0.5.1",
+  "version": "0.5.2",
   "description": "DSSA Node.js frontend: serves the browser UI and calls the Python bridge over a Unix socket.",
   "private": true,
   "type": "module",

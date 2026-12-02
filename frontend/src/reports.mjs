@@ -43,6 +43,7 @@ function summary(v) {
 }
 export function planReportPage(me,version,v) {
   const report=reportBody(me,v);
+  if(v.historical && v.removed_server) return layout('Plan',html`${summary(v)}${report}<p class="notice" role="status">The saved server <b>${v.target_id}</b> was removed. You can read this plan and its saved run report here, but it cannot be approved, applied, reported on the server again or resumed. To work on the server, add it again and make a new plan.</p>`,me,version);
   if(v.historical) return layout('Plan',html`${summary(v)}${report}<p class="notice" role="status">This plan was made on an earlier temporary connection to <b>${v.target_id}</b>${v.legacy?' before ownership was recorded':', which has ended'}. You can read it and its saved run report here, but it cannot be approved, applied, reported on the server again or resumed. To work on the server, connect again and make a new plan.</p>`,me,version);
   // Existing native plan renderer owns its controls and layout. Insert our trusted
   // native fragment immediately before the fixed main closing tag.

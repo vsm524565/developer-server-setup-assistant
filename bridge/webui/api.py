@@ -178,6 +178,12 @@ class ApiHandler(BaseHTTPRequestHandler):
                 return self.apps(user, parts[3])
             if (method, parts[4]) == ("POST", "plan"):
                 return self.plan(user, parts[3], body)
+            if (method, parts[4]) == ("POST", "remove"):
+                confirm = body.get("confirm", "")
+                if not isinstance(confirm, str):
+                    raise ApiError(HTTPStatus.BAD_REQUEST, "bad_request", "confirm must be text.")
+                self.app.remove_saved(user, parts[3], confirm)
+                return {}
             if (method, parts[4]) == ("POST", "end"):
                 servers_view.end_access(self.app, token, user, parts[3], self.texts(body, ("connection",))["connection"])
                 return {}
