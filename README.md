@@ -1,7 +1,14 @@
 # Developer Server Setup Assistant
 
-A developer-focused Linux server preparation tool being built as part of a
-hands-on DevOps engineering project.
+A Linux server preparation tool that connects over SSH, discovers the server
+and its control panel, installs the selected web stack, and reports whether
+the server is ready for application deployment.
+
+**Latest release: [DSSA v0.5.0](https://github.com/vsm524565/developer-server-setup-assistant/releases/tag/v0.5.0)**
+— native Node.js frontend over a socket-only Python bridge and the Bash/SSH
+execution engine, covering 39 applications and 96 supported variants.
+Install from the verified release archive and SHA256SUMS attached to the
+release.
 
 ## Problem
 
@@ -79,10 +86,10 @@ Initial control-panel support:
 
 ## Current Status
 
-🚧 Project under active development.
+✅ **Released — [v0.5.0](https://github.com/vsm524565/developer-server-setup-assistant/releases/tag/v0.5.0).**
+The release notes list the validation results (packaged Node 32/32,
+frontend/API integration 35/35, production HTTPS acceptance 17/17) and the
+known limits.
 
-Current milestone:
-
-**Milestone 1 — SSH connection, sudo verification and server discovery**
-
-No production use is recommended at this stage.
+The sections above describe the project's original plan. Development
+continues on newer milestones.
