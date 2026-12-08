@@ -11,5 +11,5 @@
     "start": "node src/server.mjs",
     "test": "node --test test/*.test.mjs"
   },
-  "license": "UNLICENSED"
+  "license": "MIT"
 }
